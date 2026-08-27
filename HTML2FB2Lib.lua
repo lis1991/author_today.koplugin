@@ -1,5 +1,211 @@
--- Полный Lua-порт HTML2FB2Lib.js.
--- Исходная библиотека: Ox90, HTML2FB2Lib v0.12.2, MIT License.
-local HTML2FB2Lib = {}
+-- HTML2FB2Lib.lua
+-- Lua port of HTML2FB2Lib.js v0.12.2 by Ox90.
+-- Original work and this port are distributed under the MIT License.
 
+local HTML2FB2Lib = { VERSION = "0.12.2-lua" }
+
+local function escape(value)
+    value = tostring(value or "")
+    return value:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+        :gsub('"', "&quot;"):gsub("'", "&apos;")
+end
+
+local function base64(data)
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    return ((data:gsub(".", function(char)
+        local byte, bits = char:byte(), ""
+        for i = 8, 1, -1 do bits = bits .. (byte % 2 ^ i - byte % 2 ^ (i - 1) > 0 and "1" or "0") end
+        return bits
+    end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(bits)
+        if #bits < 6 then return "" end
+        local value = 0
+        for i = 1, 6 do if bits:sub(i, i) == "1" then value = value + 2 ^ (6 - i) end end
+        return alphabet:sub(value + 1, value + 1)
+    end) .. ({ "", "==", "=" })[#data % 3 + 1])
+end
+
+local Element = {}
+Element.__index = Element
+
+function Element.new(name, value, attributes)
+    return setmetatable({ name = name, value = value, attributes = attributes or {}, children = {} }, Element)
+end
+
+function Element:add(child)
+    if child then self.children[#self.children + 1] = child end
+    return self
+end
+
+function Element:has_value()
+    return self.name == "empty-line" or self.value ~= nil or #self.children > 0
+end
+
+function Element:xml()
+    if self.name == "#text" then return escape(self.value) end
+    local attributes = {}
+    for key, value in pairs(self.attributes) do
+        if value ~= nil and value ~= "" then attributes[#attributes + 1] = " " .. key .. "=\"" .. escape(value) .. "\"" end
+    end
+    table.sort(attributes)
+    local content = self.value and escape(self.value) or ""
+    for _, child in ipairs(self.children) do content = content .. child:xml() end
+    if content == "" and self.name == "empty-line" then return "<empty-line/>" end
+    return "<" .. self.name .. table.concat(attributes) .. ">" .. content .. "</" .. self.name .. ">"
+end
+
+local function text(value) return Element.new("#text", value) end
+local function paragraph(value) return Element.new("p", value) end
+
+local Author = {}
+Author.__index = Author
+function Author.new(value)
+    local parts = {}
+    for part in tostring(value or ""):gmatch("%S+") do parts[#parts + 1] = part end
+    local self = setmetatable({}, Author)
+    if #parts == 1 then self.nickname = parts[1]
+    elseif #parts == 2 then self.first_name, self.last_name = parts[1], parts[2]
+    elseif #parts > 2 then self.first_name, self.last_name = parts[1], parts[#parts]; self.middle_name = table.concat(parts, " ", 2, #parts - 1) end
+    return self
+end
+function Author:xml(tag)
+    local node = Element.new(tag or "author")
+    for _, item in ipairs({ { "first-name", self.first_name }, { "middle-name", self.middle_name }, { "last-name", self.last_name }, { "nickname", self.nickname }, { "home-page", self.home_page } }) do
+        if item[2] then node:add(Element.new(item[1], item[2])) end
+    end
+    return node
+end
+function Author:display_name()
+    return self.nickname or table.concat({ self.first_name or "", self.middle_name or "", self.last_name or "" }, " "):gsub("%s+$", "")
+end
+
+local Image = {}
+Image.__index = Image
+function Image.new(data, mime_type)
+    return setmetatable({ data = data, mime_type = mime_type, id = nil }, Image)
+end
+function Image:suffix()
+    return ({ ["image/png"] = ".png", ["image/jpeg"] = ".jpg", ["image/gif"] = ".gif", ["image/webp"] = ".webp", ["image/bmp"] = ".bmp" })[self.mime_type] or ""
+end
+function Image:xml()
+    return Element.new("image", nil, { ["l:href"] = "#" .. self.id })
+end
+function Image:binary_xml()
+    return Element.new("binary", base64(self.data), { id = self.id, ["content-type"] = self.mime_type })
+end
+
+local Note = {}
+Note.__index = Note
+function Note.new(value, title)
+    return setmetatable({ value = value or "", title = title, id = nil }, Note)
+end
+function Note:link_xml()
+    return Element.new("a", "[" .. tostring(self.title) .. "]", { ["l:href"] = "#" .. self.id, type = "note" })
+end
+function Note:section_xml()
+    local section = Element.new("section", nil, { id = self.id })
+    local title = Element.new("title"):add(paragraph(self.title))
+    return section:add(title):add(paragraph(self.value))
+end
+
+local Chapter = {}
+Chapter.__index = Chapter
+function Chapter.new(title)
+    return setmetatable({ title = title, children = {} }, Chapter)
+end
+function Chapter:add(element) if element and element:has_value() then self.children[#self.children + 1] = element end return self end
+function Chapter:xml()
+    local section = Element.new("section")
+    if self.title and self.title ~= "" then section:add(Element.new("title"):add(paragraph(self.title))) end
+    for _, child in ipairs(self.children) do
+        if child.name == "p" or child.name == "subtitle" or child.name == "image" or child.name == "empty-line" or child.name == "cite" then section:add(child)
+        else section:add(paragraph():add(child)) end
+    end
+    return section
+end
+
+local Document = {}
+Document.__index = Document
+function Document.new(options)
+    options = options or {}
+    local self = setmetatable({}, Document)
+    self.title = options.title or ""
+    self.authors, self.genres, self.keywords, self.chapters, self.notes, self.binaries = {}, options.genres or {}, options.keywords or {}, {}, {}, {}
+    self.annotation, self.date, self.sequence = options.annotation, options.date, options.sequence
+    self.source_url, self.program_name, self.language = options.source_url, options.program_name, options.language or "ru"
+    self.history, self.id_prefix = options.history or {}, options.id_prefix or "h2f2l_"
+    for _, author in ipairs(options.authors or {}) do self:add_author(author) end
+    return self
+end
+function Document:add_author(author) self.authors[#self.authors + 1] = getmetatable(author) == Author and author or Author.new(author); return self end
+function Document:add_chapter(chapter) self.chapters[#self.chapters + 1] = chapter; return self end
+function Document:add_note(note) self.notes[#self.notes + 1] = note; return note end
+function Document:add_image(image) self.binaries[#self.binaries + 1] = image; return image end
+function Document:_mark_ids()
+    for index, note in ipairs(self.notes) do note.id = note.id or "note" .. index; note.title = note.title or tostring(index) end
+    for index, image in ipairs(self.binaries) do image.id = image.id or ("image" .. index .. image:suffix()) end
+end
+function Document:_book_id()
+    local hash, source = 0, self.source_url or self.title
+    for index = 1, #source do hash = (hash * 31 + source:byte(index)) % 2147483647 end
+    return self.id_prefix .. tostring(hash)
+end
+function Document:to_string()
+    self:_mark_ids()
+    local title_info = Element.new("title-info")
+    if #self.genres == 0 then title_info:add(Element.new("genre", "network_literature")) else for _, genre in ipairs(self.genres) do title_info:add(Element.new("genre", genre)) end end
+    if #self.authors == 0 then title_info:add(Author.new("Неизвестный автор"):xml()) else for _, author in ipairs(self.authors) do title_info:add(author:xml()) end end
+    title_info:add(Element.new("book-title", self.title))
+    if self.annotation then title_info:add(self.annotation) end
+    if #self.keywords > 0 then title_info:add(Element.new("keywords", table.concat(self.keywords, ", "))) end
+    if self.date then title_info:add(Element.new("date", self.date, { value = self.date })) end
+    if self.sequence then title_info:add(Element.new("sequence", nil, { name = self.sequence.name, number = self.sequence.number })) end
+    title_info:add(Element.new("lang", self.language))
+    local document_info = Element.new("document-info"):add(Author.new("Ox90"):xml())
+    if self.program_name then document_info:add(Element.new("program-used", self.program_name)) end
+    if self.source_url then document_info:add(Element.new("src-url", self.source_url)) end
+    document_info:add(Element.new("id", self:_book_id())):add(Element.new("version", "1.0"))
+    local description = Element.new("description"):add(title_info):add(document_info)
+    local body = Element.new("body")
+    if self.title ~= "" then body:add(Element.new("title"):add(paragraph(self.title))) end
+    for _, chapter in ipairs(self.chapters) do body:add(chapter:xml()) end
+    local root = Element.new("FictionBook", nil, { xmlns = "http://www.gribuser.ru/xml/fictionbook/2.0", ["xmlns:l"] = "http://www.w3.org/1999/xlink" }):add(description):add(body)
+    if #self.notes > 0 then local notes = Element.new("body", nil, { name = "notes" }):add(Element.new("title"):add(paragraph("Примечания"))); for _, note in ipairs(self.notes) do notes:add(note:section_xml()) end; root:add(notes) end
+    for _, image in ipairs(self.binaries) do root:add(image:binary_xml()) end
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" .. root:xml()
+end
+
+local Parser = {}
+Parser.__index = Parser
+function Parser.new(document) return setmetatable({ document = document }, Parser) end
+function Parser:from_html(node)
+    if type(node) == "string" then return text(node) end
+    local name = tostring(node.name or node.tagName or node.tag or ""):upper()
+    local attributes = node.attributes or node.attr or {}
+    local children = node.childNodes or node.children or node.nodes or node.child or {}
+    local map = { P = "p", LI = "p", SUBTITLE = "subtitle", BLOCKQUOTE = "cite", U = "emphasis", EM = "emphasis", EMPHASIS = "emphasis", I = "emphasis", S = "strikethrough", DEL = "strikethrough", STRIKE = "strikethrough", STRONG = "strong", B = "strong", SUB = "sub", SUP = "sup" }
+    if name == "SCRIPT" or name == "STYLE" then return nil end
+    if name == "BR" then return Element.new("empty-line") end
+    if name == "HR" then return paragraph("---") end
+    if name == "IMG" then local image = Image.new(attributes.data or "", attributes["data-mime"] or attributes.type or "image/jpeg"); self.document:add_image(image); return image:xml() end
+    local element = Element.new(map[name] or (name == "A" and "a") or "#text", nil, name == "A" and { ["l:href"] = attributes.href or attributes["l:href"] or "" } or {})
+    if element.name == "#text" and node.text then element.value = node.text end
+    for _, child in ipairs(children) do local converted = self:from_html(child); if converted then element:add(converted) end end
+    return element
+end
+function Parser:chapter(title, root)
+    local chapter = Chapter.new(title)
+    local nodes = root.childNodes or root.children or root.nodes or root.child or { root }
+    for _, node in ipairs(nodes) do local element = self:from_html(node); if element then chapter:add(element) end end
+    self.document:add_chapter(chapter)
+    return chapter
+end
+
+HTML2FB2Lib.Element = Element
+HTML2FB2Lib.Author = Author
+HTML2FB2Lib.Image = Image
+HTML2FB2Lib.Note = Note
+HTML2FB2Lib.Chapter = Chapter
+HTML2FB2Lib.Document = Document
+HTML2FB2Lib.Parser = Parser
+HTML2FB2Lib.base64 = base64
 return HTML2FB2Lib
