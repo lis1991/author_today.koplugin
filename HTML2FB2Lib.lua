@@ -1,6 +1,15 @@
 -- HTML2FB2Lib.lua
 -- Lua port of HTML2FB2Lib.js v0.12.2 by Ox90.
 -- Original work and this port are distributed under the MIT License.
+--
+-- Изменения в этом порту относительно оригинала (нужны для author_today.koplugin):
+--   1. "#text"-элементы стали прозрачными контейнерами: неизвестные HTML-теги
+--      (span, div, h2...) выводят своих детей, иначе текст глав терялся бы;
+--   2. "image" считается имеющим значение в has_value() — ссылки на картинки
+--      в главах больше не отбрасываются;
+--   3. добавлена поддержка обложки: Document.new{coverpage=Image}, add_coverpage();
+--   4. id картинок присваивается при разборе главы (Parser.image_counter),
+--      чтобы ссылка <image l:href> совпадала с id binary.
 
 local HTML2FB2Lib = { VERSION = "0.12.2-lua" }
 
@@ -37,14 +46,26 @@ function Element:add(child)
 end
 
 function Element:has_value()
-    return self.name == "empty-line" or self.value ~= nil or #self.children > 0
+    -- "image" добавлен: ссылка на картинку не имеет ни значения, ни детей,
+    -- но должна попадать в FB2 (иначе картинки глав терялись)
+    return self.name == "empty-line" or self.name == "image" or self.value ~= nil or #self.children > 0
 end
 
 function Element:xml()
-    if self.name == "#text" then return escape(self.value) end
+    if self.name == "#text" then
+        -- Прозрачный контейнер: неизвестные HTML-теги (span, div, h2...) попадают в
+        -- "#text"-элементы, поэтому при наличии детей выводим их содержимое,
+        -- иначе весь текст внутри <span> терялся бы.
+        if #self.children > 0 then
+            local content = self.value and escape(self.value) or ""
+            for _, child in ipairs(self.children) do content = content .. child:xml() end
+            return content
+        end
+        return escape(self.value)
+    end
     local attributes = {}
     for key, value in pairs(self.attributes) do
-        if value ~= nil and value ~= "" then attributes[#attributes + 1] = " " .. key .. "=\"" .. escape(value) .. "\"" end
+        if value ~= nil and value ~= "" then attributes[#attributes + 1] = " " .. key .. "="" .. escape(value) .. """ end
     end
     table.sort(attributes)
     local content = self.value and escape(self.value) or ""
@@ -131,18 +152,39 @@ function Document.new(options)
     self.title = options.title or ""
     self.authors, self.genres, self.keywords, self.chapters, self.notes, self.binaries = {}, options.genres or {}, options.keywords or {}, {}, {}, {}
     self.annotation, self.date, self.sequence = options.annotation, options.date, options.sequence
+    self.coverpage = options.coverpage
     self.source_url, self.program_name, self.language = options.source_url, options.program_name, options.language or "ru"
     self.history, self.id_prefix = options.history or {}, options.id_prefix or "h2f2l_"
     for _, author in ipairs(options.authors or {}) do self:add_author(author) end
+    if self.coverpage then self:add_coverpage(self.coverpage) end
     return self
 end
 function Document:add_author(author) self.authors[#self.authors + 1] = getmetatable(author) == Author and author or Author.new(author); return self end
+function Document:add_coverpage(image)
+    if image then
+        self.coverpage = image
+        -- не дублировать binary, если обложка уже добавлена
+        for _, existing in ipairs(self.binaries) do
+            if existing == image then return self end
+        end
+        self.binaries[#self.binaries + 1] = image
+    end
+    return self
+end
 function Document:add_chapter(chapter) self.chapters[#self.chapters + 1] = chapter; return self end
 function Document:add_note(note) self.notes[#self.notes + 1] = note; return note end
 function Document:add_image(image) self.binaries[#self.binaries + 1] = image; return image end
 function Document:_mark_ids()
+    if self.coverpage and not self.coverpage.id then self.coverpage.id = "cover" .. self.coverpage:suffix() end
     for index, note in ipairs(self.notes) do note.id = note.id or "note" .. index; note.title = note.title or tostring(index) end
-    for index, image in ipairs(self.binaries) do image.id = image.id or ("image" .. index .. image:suffix()) end
+    -- id картинок уже присвоены при разборе (см. Parser:from_html); здесь — только fallback
+    local image_index = 0
+    for _, image in ipairs(self.binaries) do
+        if image ~= self.coverpage then
+            image_index = image_index + 1
+            image.id = image.id or ("image" .. image_index .. image:suffix())
+        end
+    end
 end
 function Document:_book_id()
     local hash, source = 0, self.source_url or self.title
@@ -158,6 +200,7 @@ function Document:to_string()
     if self.annotation then title_info:add(self.annotation) end
     if #self.keywords > 0 then title_info:add(Element.new("keywords", table.concat(self.keywords, ", "))) end
     if self.date then title_info:add(Element.new("date", self.date, { value = self.date })) end
+    if self.coverpage then title_info:add(Element.new("coverpage"):add(self.coverpage:xml())) end
     if self.sequence then title_info:add(Element.new("sequence", nil, { name = self.sequence.name, number = self.sequence.number })) end
     title_info:add(Element.new("lang", self.language))
     local document_info = Element.new("document-info"):add(Author.new("Ox90"):xml())
@@ -176,7 +219,7 @@ end
 
 local Parser = {}
 Parser.__index = Parser
-function Parser.new(document) return setmetatable({ document = document }, Parser) end
+function Parser.new(document) return setmetatable({ document = document, image_counter = 0 }, Parser) end
 function Parser:from_html(node)
     if type(node) == "string" then return text(node) end
     local name = tostring(node.name or node.tagName or node.tag or ""):upper()
@@ -186,7 +229,15 @@ function Parser:from_html(node)
     if name == "SCRIPT" or name == "STYLE" then return nil end
     if name == "BR" then return Element.new("empty-line") end
     if name == "HR" then return paragraph("---") end
-    if name == "IMG" then local image = Image.new(attributes.data or "", attributes["data-mime"] or attributes.type or "image/jpeg"); self.document:add_image(image); return image:xml() end
+    -- id присваивается сразу: ссылка <image l:href> строится в момент разбора главы,
+    -- до вызова Document:to_string()/_mark_ids()
+    if name == "IMG" then
+        local image = Image.new(attributes.data or "", attributes["data-mime"] or attributes.type or "image/jpeg")
+        self.image_counter = self.image_counter + 1
+        image.id = "image" .. tostring(self.image_counter) .. image:suffix()
+        self.document:add_image(image)
+        return image:xml()
+    end
     local element = Element.new(map[name] or (name == "A" and "a") or "#text", nil, name == "A" and { ["l:href"] = attributes.href or attributes["l:href"] or "" } or {})
     if element.name == "#text" and node.text then element.value = node.text end
     for _, child in ipairs(children) do local converted = self:from_html(child); if converted then element:add(converted) end end
