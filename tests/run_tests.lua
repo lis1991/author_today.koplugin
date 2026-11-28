@@ -14,7 +14,7 @@ run_tests.lua — простой тестовый раннер плагина au
 
 local function setup_package_path()
     local here = arg and arg[0] or "tests/run_tests.lua"
-    local root = here:match("^(.*)tests[/\\\\]run_tests%.lua$") or ""
+    local root = here:match("^(.*)tests[/\\]run_tests%.lua$") or ""
     if root == "" then root = "./" end
     package.path = root .. "?.lua;" .. root .. "tests/?.lua;" .. package.path
 end
