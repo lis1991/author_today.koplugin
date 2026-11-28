@@ -65,7 +65,7 @@ function Element:xml()
     end
     local attributes = {}
     for key, value in pairs(self.attributes) do
-        if value ~= nil and value ~= "" then attributes[#attributes + 1] = " " .. key .. "="" .. escape(value) .. """ end
+        if value ~= nil and value ~= "" then attributes[#attributes + 1] = " " .. key .. "=\"" .. escape(value) .. "\"" end
     end
     table.sort(attributes)
     local content = self.value and escape(self.value) or ""
