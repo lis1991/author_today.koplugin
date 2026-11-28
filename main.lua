@@ -111,26 +111,30 @@ function AuthorToday:init()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
-    -- автосинхронизация при старте KOReader (только в контексте файлового менеджера)
-    if self.ui and self.ui.file_chooser and not self._autosync_scheduled then
+    -- автосинхронизация при старте KOReader; проверяем файловый менеджер
+    -- в колбэке: к этому моменту FileManager полностью инициализирован
+    if not self._autosync_scheduled then
         self._autosync_scheduled = true
         UIManager:scheduleIn(15, function()
             self._autosync_scheduled = false
-            self:tryAutoSync()
+            if self.ui and self.ui.file_chooser then
+                self:tryAutoSync()
+            end
         end)
     end
 end
 
+-- Регистрация пункта меню: вызывается KOReader у всех модулей,
+-- зарегистрированных через registerToMainMenu (см. kindlemodshelf.me/koreaderplugindev).
+-- Без условий по контексту — пункт доступен и в файловом менеджере, и при открытой книге.
 function AuthorToday:addToMainMenu(menu_items)
-    if self.ui and self.ui.file_chooser then
-        menu_items.author_today = {
-            text = _("Author.Today"),
-            sorting_hint = "search",
-            callback = function()
-                self:showMainMenu()
-            end,
-        }
-    end
+    menu_items.author_today = {
+        text = _("Author.Today"),
+        sorting_hint = "more_tools",
+        callback = function()
+            self:showMainMenu()
+        end,
+    }
 end
 
 function AuthorToday:onDispatcherRegisterActions()
