@@ -8,7 +8,7 @@ ATUtils.lua — чистая логика плагина author_today.koplugin, 
   - parseReaderIndex           — разбор app.init("readerIndex", {...}) страницы /reader/{id}
   - diffChapters               — список глав для скачивания (инкрементальный/полный режим)
   - safeFilename               — безопасное имя файла
-  - json                       — вендоренный dkjson (см. ATJson.lua)
+  - json                       — минимальный JSON-кодек (см. ATJson.lua)
 
 Расшифровка: сервер отдаёт текст главы посимвольно (по UTF-16 единицам)
 зашифрованным XOR'ом ключом reverse(reader-secret) .. "@_@" .. userId.

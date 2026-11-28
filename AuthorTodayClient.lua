@@ -319,7 +319,8 @@ function AuthorTodayClient:getCurrentUser()
     return { ok = true, user = { id = result.data.id, name = result.data.fio or result.data.userName or result.data.login } }
 end
 
--- Проверяет авторизацию, при необходимости обновляет токен.
+-- Проверяет авторизацию, при необходимости обновляет токен. Данные логина/пароля
+-- не хранятся в памяти клиента — всё читается из Storage.
 function AuthorTodayClient:ensureAuth()
     local user = self:getCurrentUser()
     if user.ok then return { ok = true, user = user.user } end
