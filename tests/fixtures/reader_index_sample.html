@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="ru" class="reader">
+<head><meta charset="utf-8"></head>
+<body>
+<script>
+    AmCharts_path = "/dist/vendor/amcharts/";
+
+    app.setOptions({
+        isAuthenticated: true,
+        emailConfirmed: true,
+        rootUrl: "/",
+        userId: 42737,
+        prodEnv: true,
+        yaCounterId: 35844850,
+        yaKassaBlocked: false,
+        isApp: false,
+        statsApiUrl: "https://author.today/st/v1/",
+        webApiUrl: "/api/"
+
+    });
+</script>
+<script>
+
+        if (isHyphenation()) {
+            try {
+                var script = document.createElement('script');
+                script.src = "/distCommon/lib/hyphenopoly/Hyphenopoly_Loader.js";
+                script.onload = function() {
+                    appInit(Hyphenopoly);
+                };
+                document.getElementsByTagName('head')[0].appendChild(script);
+            } catch (err) {
+                appInit(null);
+            }
+        } else {
+            appInit(null);
+        }
+
+        function isHyphenation() {
+
+            var settingsText = localStorage.getItem('author.today.reader.settings');
+
+            if (settingsText) {
+                var settingEls = settingsText.split(',');
+                for (var i = 0; i < settingEls.length; i++) {
+                    if (settingEls[i].indexOf("hyphenation") !== -1 && settingEls[i].indexOf("true") !== -1) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        function appInit(hyphenopoly) {
+            app.init("readerIndex",
+                {
+                    hyphenopoly: hyphenopoly,
+                    workId: 342061,
+                    workTitle: "\u0421\u043A\u0443\u043B\u044C\u043F\u0442\u043E\u0440 \u0424\u0430\u043D\u0442\u0430\u0437\u0438\u0438. \u0422\u043E\u043C 1",
+                    workForm: "Novel",
+                    authorName: 'Кай',
+                    protection: false,
+                    chapterId: 3138560,
+                    chapters: [{"textLength":16866,"id":3138560,"title":"Глава 1. Зарождение.","publishTime":null,"autoPublishTime":null},{"textLength":24425,"id":3147228,"title":"Глава 2. Проростание","publishTime":null,"autoPublishTime":null},{"textLength":16951,"id":3149705,"title":"Глава 3. Цветение","publishTime":null,"autoPublishTime":null},{"textLength":16153,"id":3150947,"title":"Глава 4. Созревание","publishTime":null,"autoPublishTime":null},{"textLength":20514,"id":3153442,"title":"Глава 5. Меланхолия","publishTime":null,"autoPublishTime":null},{"textLength":16791,"id":3153861,"title":"Глава 6. Мухоловка","publishTime":null,"autoPublishTime":null},{"textLength":21870,"id":3155388,"title":"Глава 7. Неудобная Правда","publishTime":null,"autoPublishTime":null},{"textLength":25700,"id":3157663,"title":"Глава 8. Перепутье","publishTime":null,"autoPublishTime":null},{"textLength":15921,"id":3163731,"title":"Глава 9. Разрушенный и построенный мост","publishTime":null,"autoPublishTime":null},{"textLength":25513,"id":3165925,"title":"Глава 10. Новые вызовы","publishTime":null,"autoPublishTime":null},{"textLength":20135,"id":3167001,"title":"Глава 11. Чудовище пьющее энергию","publishTime":null,"autoPublishTime":null},{"textLength":23275,"id":3167535,"title":"Глава 12. Бегемот","publishTime":null,"autoPublishTime":null},{"textLength":18038,"id":3169918,"title":"Глава 13. Раненый герой","publishTime":null,"autoPublishTime":null},{"textLength":16580,"id":3171985,"title":"Глава 14. Авантюра","publishTime":null,"autoPublishTime":null},{"textLength":19569,"id":3172869,"title":"Глава 15. Подготовка","publishTime":null,"autoPublishTime":null},{"textLength":16451,"id":3173649,"title":"Глава 16. Прекрасный и ужасный город","publishTime":null,"autoPublishTime":null},{"textLength":17854,"id":3174889,"title":"Глава 17. И волки сыты и фанаты целы","publishTime":null,"autoPublishTime":null},{"textLength":17184,"id":3175332,"title":"Глава 18. Знакомства","publishTime":null,"autoPublishTime":null},{"textLength":17979,"id":3176005,"title":"Глава 19. Костюм и отношения","publishTime":null,"autoPublishTime":null},{"textLength":16730,"id":3176775,"title":"Глава 20. Семейные разборки","publishTime":null,"autoPublishTime":null},{"textLength":19018,"id":3177319,"title":"Глава 21. Вечер","publishTime":null,"autoPublishTime":null},{"textLength":8623,"id":3182719,"title":"Интерлюдия: Выверт","publishTime":null,"autoPublishTime":null},{"textLength":11333,"id":3183878,"title":"Интерлюдия: Ткачиха","publishTime":null,"autoPublishTime":null},{"textLength":18621,"id":3184934,"title":"Глава 22. Интервью","publishTime":null,"autoPublishTime":null},{"textLength":18894,"id":3189452,"title":"Глава 23. Школа","publishTime":null,"autoPublishTime":null},{"textLength":10486,"id":3190436,"title":"Интерлюдия: Котел","publishTime":null,"autoPublishTime":null},{"textLength":11761,"id":3191882,"title":"Глава 24. Конец отдыха","publishTime":null,"autoPublishTime":null},{"textLength":13691,"id":3193957,"title":"Глава 25. Тренировка с Александрией","publishTime":null,"autoPublishTime":null},{"textLength":18305,"id":3194860,"title":"Глава 26. Первая кровь","publishTime":null,"autoPublishTime":null},{"textLength":18691,"id":3196635,"title":"Глава 27. Тренировка окончена","publishTime":null,"autoPublishTime":null},{"textLength":10276,"id":3196776,"title":"Глава 28. ЭлЭй - город, который нужно сделать веселым","publishTime":null,"autoPublishTime":null},{"textLength":12762,"id":3198178,"title":"Глава 29. Эйдолон","publishTime":null,"autoPublishTime":null},{"textLength":16778,"id":3200696,"title":"Глава 30. Технари или что за хрень ты собрал?","publishTime":null,"autoPublishTime":null},{"textLength":19875,"id":3203786,"title":"Интерлюдия: Панацея","publishTime":null,"autoPublishTime":null},{"textLength":19864,"id":3198578,"title":"Интерлюдия ПХО: Он так силен и в каких они отношениях?","publishTime":null,"autoPublishTime":null},{"textLength":26673,"id":3215700,"title":"Глава 31. Ярость Создателя","publishTime":null,"autoPublishTime":null},{"textLength":11071,"id":3299658,"title":"Глава 32. Иногда герои перегибают палку","publishTime":null,"autoPublishTime":null},{"textLength":10921,"id":3303815,"title":"Глава 33. И снова головная боль","publishTime":null,"autoPublishTime":null},{"textLength":14312,"id":3319053,"title":"Глава 34. Все мы просто люди","publishTime":null,"autoPublishTime":null},{"textLength":47983,"id":3325999,"title":"Интерлюдия: Эйдолон","publishTime":null,"autoPublishTime":null},{"textLength":23313,"id":3338954,"title":"Глава 35. Эмоции","publishTime":null,"autoPublishTime":null},{"textLength":9889,"id":3405175,"title":"Глава 36. Надежда","publishTime":null,"autoPublishTime":null},{"textLength":26309,"id":3442462,"title":"Интерлюдия ПХО: Мемы и что-то еще","publishTime":null,"autoPublishTime":null},{"textLength":18945,"id":3426030,"title":"Глава 37. Популярность","publishTime":null,"autoPublishTime":null},{"textLength":26897,"id":3472181,"title":"Интерлюдия: Легенда","publishTime":null,"autoPublishTime":null},{"textLength":14694,"id":3493829,"title":"Глава 38. Праздник","publishTime":null,"autoPublishTime":null}],
+                    chapterProgress: 0,
+                    sessionId: "b694f2cf-d7cb-4f41-871e-df9e9aed441a",
+                    nextSeriesWorkId: 0,
+                    epilog: "",
+                    useReadingProgress: true
+                });
+        }
+
+    </script>
+</body>
+</html>
