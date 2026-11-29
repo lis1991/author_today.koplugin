@@ -541,21 +541,21 @@ local cache_dir = Storage:getWorkCacheDir(META_WORK)
 
 -- чистим остатки прошлых прогонов
 Storage:removeWorkCache(META_WORK)
-Storage:_ensureDir(download_dir .. "/" .. META_WORK)
-Storage:_writeFile(download_dir .. "/" .. META_WORK .. "/111.html", "<p>старая глава</p>")
-Storage:_writeFile(download_dir .. "/" .. META_WORK .. "/cover.img", "COVERBYTES")
+Storage:ensureDir(download_dir .. "/" .. META_WORK)
+Storage:writeFile(download_dir .. "/" .. META_WORK .. "/111.html", "<p>старая глава</p>")
+Storage:writeFile(download_dir .. "/" .. META_WORK .. "/cover.img", "COVERBYTES")
 
 local migrated = Storage:migrateWorkCache(META_WORK)
 check("migration: файлы перенесены", migrated == true)
 check("migration: глава в новой папке",
-    Storage:_readFile(cache_dir .. "/111.html") == "<p>старая глава</p>")
+    Storage:readFile(cache_dir .. "/111.html") == "<p>старая глава</p>")
 check("migration: обложка в новой папке",
-    Storage:_readFile(cache_dir .. "/cover.img") == "COVERBYTES")
+    Storage:readFile(cache_dir .. "/cover.img") == "COVERBYTES")
 check("migration: meta.json построен с crc32",
     Storage:loadWorkMeta(META_WORK)["111"]
         and Storage:loadWorkMeta(META_WORK)["111"].crc32 == ATUtils.crc32("<p>старая глава</p>"))
 check("migration: старая папка удалена",
-    Storage:_isDir(download_dir .. "/" .. META_WORK) == false)
+    Storage:isDir(download_dir .. "/" .. META_WORK) == false)
 
 -- перезапись meta.json полными метаданными
 local work_meta = {
@@ -574,7 +574,7 @@ check("meta.json: roundtrip crc32/даты/длины",
 check("meta.json: пустая загрузка без файла", next(Storage:loadWorkMeta("no_such_work")) == nil)
 
 Storage:removeWorkCache(META_WORK)
-check("removeWorkCache: папка удалена", Storage:_isDir(cache_dir) == false)
+check("removeWorkCache: папка удалена", Storage:isDir(cache_dir) == false)
 
 -- ------------------------------------------------------------------
 

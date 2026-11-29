@@ -1,8 +1,9 @@
 -- Проверка синтаксиса всех модулей плагина (компиляция без выполнения)
 local files = {
-    "ATUtils.lua",
+    "ATUtils.lua",       -- включает JSON-кодек (бывший ATJson.lua) и decodeEntities
     "ATHTMLParser.lua",
-    "ATJson.lua",
+    "ATWebParse.lua",
+    "ATImageConv.lua",
     "HTML2FB2Lib.lua",
     "AuthorTodayStorage.lua",
     "AuthorTodayClient.lua",
