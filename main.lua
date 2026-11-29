@@ -5,9 +5,10 @@ main.lua — точка входа KOReader-плагина author_today.koplugin
   - меню «Author.Today» в главном меню KOReader;
   - «Моя библиотека» в два шага: сначала меню вида (без списка книг) —
     полка, сортировка (по последним прочитанным, дате обновления автором,
-    дате добавления, названию, автору, циклу), фильтры (форма, жанр,
-    завершённость), единый поиск по названию/автору/циклу, отметки книг
-    для синхронизации; внизу кнопка «Открыть список» — и уже там чистый
+    дате добавления, названию, автору, циклу — с направлением по
+    возрастанию/убыванию), фильтр по завершённости, единый поиск
+    по названию/автору/циклу, отметки книг для синхронизации; внизу
+    кнопка «Открыть список» — и уже там чистый
     список книг без меню; тап по книге — сводка и действия;
   - синхронизация: отмеченных книг — всегда с подтверждением и показом
     количества книг, «молча» ничего не скачивается (полки используются
@@ -747,8 +748,7 @@ function AuthorToday:ensureLibraryState()
             works = (cache and type(cache.works) == "table") and cache.works or {},
             filter = "all",         -- полка: all | Reading | Saved | Finished
             sort = "last_read",     -- см. SORT_KEYS
-            filter_form = nil,      -- workForm (nil = все формы)
-            filter_genre = nil,     -- жанр/тег (nil = все жанры)
+            sort_dir = nil,         -- направление: "asc" | "desc" (nil — по умолчанию)
             filter_status = nil,    -- finished | ongoing (nil = все)
             query = nil,            -- единый поиск по названию/автору/циклу
         }
@@ -779,91 +779,72 @@ function AuthorToday:radioItems(entries, current, set_value, on_pick)
     return items
 end
 
--- Радио-строки, встроенные в само меню библиотеки: выбор перерисовывает меню.
-function AuthorToday:libraryRadioItems(entries, current, set_value)
-    return self:radioItems(entries, current, set_value, function() self:refreshMenu() end)
+-- Направление сортировки: явный выбор пользователя или естественное значение
+-- по ключу (даты — по убыванию «новые сверху», названия/авторы — А→Я).
+function AuthorToday:effectiveSortDir(sort_key)
+    if self._lib and self._lib.sort_dir then return self._lib.sort_dir end
+    return (sort_key == "last_read" or sort_key == "updated" or sort_key == "added")
+        and "desc" or "asc"
 end
 
--- Список доступных форм произведения по кешу библиотеки (+ данные манифеста).
-function AuthorToday:availableWorkForms()
+-- Подпись строки «Сортировка: …» в меню библиотеки.
+function AuthorToday:sortLabel()
     local lib = self:ensureLibraryState()
-    local forms, seen = {}, {}
-    for _, work in ipairs(lib.works) do
-        local form = enrichWork(work).workForm
-        if form and form ~= "" and form ~= "Any" and not seen[form] then
-            seen[form] = true
-            forms[#forms + 1] = form
-        end
-    end
-    table.sort(forms, function(a, b)
-        return (workFormLabel(a) or "") < (workFormLabel(b) or "")
-    end)
-    return forms
+    local dir = self:effectiveSortDir(lib.sort)
+    return T(_("%1 — %2"), SORT_LABELS[lib.sort] or lib.sort,
+        dir == "desc" and _("по убыванию") or _("по возрастанию"))
 end
 
-function AuthorToday:buildFormFilterItems()
+-- Подменю «Полка»: выбор возвращает в меню библиотеки (radioItems → popMenu).
+function AuthorToday:buildShelfItems()
     local lib = self:ensureLibraryState()
-    local forms = self:availableWorkForms()
-    local entries = { { value = nil, label = _("Все формы") } }
-    for _, form in ipairs(forms) do
-        entries[#entries + 1] = { value = form, label = tostring(workFormLabel(form) or form) }
-    end
-    local items = self:radioItems(entries, lib.filter_form, function(value) lib.filter_form = value end)
-    if #forms == 0 then
-        table.insert(items, 2, infoItem(_("Формы появятся после обновления списка и скачивания книг (поле workForm приходит с деталями книги).")))
-    end
-    return items
+    return self:radioItems({
+        { value = "all", label = SHELF_LABELS.all },
+        { value = "Reading", label = SHELF_LABELS.Reading },
+        { value = "Saved", label = SHELF_LABELS.Saved },
+        { value = "Finished", label = SHELF_LABELS.Finished },
+    }, lib.filter, function(value) lib.filter = value end)
 end
 
--- Список жанров: теги из кеша библиотеки (+ теги скачанных книг из манифеста).
-function AuthorToday:availableGenres()
+-- Подменю «Сортировка»: ключ и направление (по возрастанию/по убыванию).
+function AuthorToday:buildSortItems()
     local lib = self:ensureLibraryState()
-    local genres, seen = {}, {}
-    for _, work in ipairs(lib.works) do
-        local tags = enrichWork(work).tags or {}
-        for _, tag in ipairs(tags) do
-            if tag and tag ~= "" and not seen[tag] then
-                seen[tag] = true
-                genres[#genres + 1] = tag
-            end
-        end
+    local items = {}
+    items[#items + 1] = infoItem(_("Ключ:"))
+    for _, item in ipairs(self:radioItems(sortEntries(), lib.sort,
+        function(value) lib.sort = value end)) do
+        items[#items + 1] = item
     end
-    table.sort(genres, function(a, b) return ATUtils.lower(a) < ATUtils.lower(b) end)
-    return genres
-end
-
-function AuthorToday:buildGenreFilterItems()
-    local lib = self:ensureLibraryState()
-    local entries = {
-        { value = nil, label = _("Все жанры") },
-        { value = "", label = _("Без жанра") },
-    }
-    local genres = self:availableGenres()
-    for _, genre in ipairs(genres) do
-        entries[#entries + 1] = { value = genre, label = genre }
-    end
-    local items = self:radioItems(entries, lib.filter_genre, function(value) lib.filter_genre = value end)
-    if #genres == 0 then
-        table.insert(items, 3, infoItem(_("Жанры появятся после скачивания книг (теги приходят с деталями книги).")))
-    end
-    if not Storage:read("web_mode") and #lib.works > 0 then
-        items[#items + 1] = {
-            text = _("Собрать жанры всех книг с сервера"),
-            callback = function()
-                self:collectGenresFromServer()
-            end,
-        }
+    items[#items + 1] = infoItem(_("Направление: для дат — «новые/старые сверху», для названий и авторов — Я→А / А→Я."))
+    for _, item in ipairs(self:radioItems({
+        { value = "desc", label = _("По убыванию") },
+        { value = "asc", label = _("По возрастанию") },
+    }, self:effectiveSortDir(lib.sort), function(value) lib.sort_dir = value end)) do
+        items[#items + 1] = item
     end
     return items
 end
 
 function AuthorToday:buildStatusFilterItems()
     local lib = self:ensureLibraryState()
-    return self:radioItems({
+    -- сколько книг с известным статусом: с мобильного API (вход по паролю/
+    -- токену) isFinished приходит для всех; при входе по кукам — только для
+    -- скачанных книг (из манифеста). Честно предупреждаем об этом.
+    local known, total = 0, 0
+    for _, work in ipairs(lib.works) do
+        total = total + 1
+        if enrichWork(work).isFinished ~= nil then known = known + 1 end
+    end
+    local items = self:radioItems({
         { value = nil, label = _("Все") },
         { value = "finished", label = STATUS_LABELS.finished },
         { value = "ongoing", label = STATUS_LABELS.ongoing },
     }, lib.filter_status, function(value) lib.filter_status = value end)
+    if known < total then
+        table.insert(items, 2, infoItem(T(_("Статус известен для %1 из %2 книг: при входе по кукам — только для скачанных; выполните вход по паролю/токену (Аккаунт → Вход), чтобы узнать статусы всех книг."),
+            known, total)))
+    end
+    return items
 end
 
 -- Единый поиск: название, автор, цикл.
@@ -878,47 +859,42 @@ function AuthorToday:editLibrarySearch()
     end)
 end
 
--- Список работ, прошедших все фильтры и поиск (обогащённые копии).
+-- Список работ, прошедших все фильтры и поиск (обогащённые копии),
+-- отсортированный по текущему ключу и направлению сортировки.
 function AuthorToday:filteredLibraryWorks()
     local lib = self:ensureLibraryState()
     local shown = {}
     for _, work in ipairs(lib.works) do
         if lib.filter == "all" or (work.inLibraryState or "") == lib.filter then
             local view = enrichWork(work)
-            local tags = view.tags or {}
-            local has_tags = #tags > 0
+            -- Статус известен не для всех книг: с мобильного API (вход по
+            -- паролю/токену) приходит isFinished, при входе по кукам — только
+            -- для скачанных (из манифеста). Неизвестный статус не считается
+            -- ни «онгоингом», ни «завершённой» — иначе фильтр «онгоинг»
+            -- показывал все книги подряд (регрессия «показывает 202»).
             local status_ok = true
             if lib.filter_status == "finished" then
                 status_ok = view.isFinished == true
             elseif lib.filter_status == "ongoing" then
-                status_ok = view.isFinished ~= true
+                status_ok = view.isFinished == false
             end
-            local form_ok = lib.filter_form == nil
-                or (view.workForm or "") == lib.filter_form
-            local genre_ok = true
-            if lib.filter_genre == "" then
-                genre_ok = not has_tags
-            elseif lib.filter_genre ~= nil then
-                genre_ok = false
-                for _, tag in ipairs(tags) do
-                    if tag == lib.filter_genre then genre_ok = true break end
-                end
-            end
-            if status_ok and form_ok and genre_ok
-                and ATUtils.workMatchesQuery(view, lib.query) then
+            if status_ok and ATUtils.workMatchesQuery(view, lib.query) then
                 shown[#shown + 1] = view
             end
         end
     end
-    ATUtils.sortWorks(shown, lib.sort)
+    -- ВАЖНО: sortWorks возвращает отсортированную копию (исходный список
+    -- не меняет) — результат ОБЯЗАН быть присвоен, иначе сортировка не
+    -- применяется вовсе (регрессия «сортировки так и не происходит»).
+    shown = ATUtils.sortWorks(shown, lib.sort, self:effectiveSortDir(lib.sort))
     return shown
 end
 
 --[[
-Меню библиотеки: выбор вида (полка, сортировка, фильтры, поиск, отметки) —
-без списка книг. Список открывается кнопкой «Открыть список» внизу
-(buildLibraryListItems); полка и сортировка выбраны строками-радио прямо
-здесь, фильтры и поиск — подменю.
+Меню библиотеки: выбор вида без списка книг (по требованию пользователя).
+Полка и сортировка — подменю (встроенные строки-радио раздували меню на два
+экрана), статус и поиск — подменю; внизу кнопка «Открыть список» ведёт в
+чистый список книг (buildLibraryListItems).
 ]]
 function AuthorToday:buildLibraryItems()
     local lib = self:ensureLibraryState()
@@ -933,44 +909,16 @@ function AuthorToday:buildLibraryItems()
     end
     items[#items + 1] = infoItem(info)
 
-    -- полка: строки-радио прямо в меню, выбор перерисовывает меню
-    items[#items + 1] = infoItem(_("Полка:"))
-    for _, item in ipairs(self:libraryRadioItems({
-        { value = "all", label = SHELF_LABELS.all },
-        { value = "Reading", label = SHELF_LABELS.Reading },
-        { value = "Saved", label = SHELF_LABELS.Saved },
-        { value = "Finished", label = SHELF_LABELS.Finished },
-    }, lib.filter, function(value) lib.filter = value end)) do
-        items[#items + 1] = item
-    end
-
-    -- сортировка: те же строки-радио
-    items[#items + 1] = infoItem(_("Сортировка:"))
-    for _, item in ipairs(self:libraryRadioItems(sortEntries(), lib.sort,
-        function(value) lib.sort = value end)) do
-        items[#items + 1] = item
-    end
-
-    -- поиск и фильтры: строка показывает текущее значение
     items[#items + 1] = {
-        text = lib.query and T(_("Поиск: «%1» (нажмите, чтобы изменить)"), lib.query)
-            or _("Поиск по названию / автору / циклу"),
+        text = T(_("Полка: %1"), SHELF_LABELS[lib.filter] or lib.filter),
         callback = function()
-            self:editLibrarySearch()
+            self:openSubmenu(_("Полка библиотеки"), self.buildShelfItems)
         end,
     }
     items[#items + 1] = {
-        text = T(_("Форма: %1"), lib.filter_form
-            and tostring(workFormLabel(lib.filter_form) or lib.filter_form) or _("все")),
+        text = T(_("Сортировка: %1"), self:sortLabel()),
         callback = function()
-            self:openSubmenu(_("Фильтр по форме"), self.buildFormFilterItems)
-        end,
-    }
-    items[#items + 1] = {
-        text = T(_("Жанр: %1"), lib.filter_genre == nil and _("все")
-            or (lib.filter_genre == "" and _("без жанра") or lib.filter_genre)),
-        callback = function()
-            self:openSubmenu(_("Фильтр по жанру"), self.buildGenreFilterItems)
+            self:openSubmenu(_("Сортировка"), self.buildSortItems)
         end,
     }
     items[#items + 1] = {
@@ -980,13 +928,18 @@ function AuthorToday:buildLibraryItems()
             self:openSubmenu(_("Фильтр по завершённости"), self.buildStatusFilterItems)
         end,
     }
-    if lib.query or lib.filter_form or lib.filter_genre or lib.filter_status or lib.filter ~= "all" then
+    items[#items + 1] = {
+        text = lib.query and T(_("Поиск: «%1» (нажмите, чтобы изменить)"), lib.query)
+            or _("Поиск по названию / автору / циклу"),
+        callback = function()
+            self:editLibrarySearch()
+        end,
+    }
+    if lib.query or lib.filter_status or lib.filter ~= "all" then
         items[#items + 1] = {
             text = _("Сбросить поиск и фильтры"),
             callback = function()
                 lib.query = nil
-                lib.filter_form = nil
-                lib.filter_genre = nil
                 lib.filter_status = nil
                 lib.filter = "all"
                 self:refreshMenu()
@@ -1034,21 +987,15 @@ end
 function AuthorToday:libraryViewLabel()
     local lib = self:ensureLibraryState()
     local label = SHELF_LABELS[lib.filter]
-    if lib.filter_form then
-        label = label .. T(_(" • форма: %1"), tostring(workFormLabel(lib.filter_form) or lib.filter_form))
-    end
-    if lib.filter_genre == "" then
-        label = label .. _(" • без жанра")
-    elseif lib.filter_genre then
-        label = label .. T(_(" • жанр: %1"), lib.filter_genre)
-    end
     if lib.filter_status then
         label = label .. " • " .. STATUS_LABELS[lib.filter_status]
     end
     if lib.query then
         label = label .. T(_(" • поиск: «%1»"), lib.query)
     end
-    return label .. " • " .. (SORT_LABELS[lib.sort] or lib.sort)
+    local dir = self:effectiveSortDir(lib.sort)
+    return label .. T(_(" • %1, %2"), SORT_LABELS[lib.sort] or lib.sort,
+        dir == "desc" and _("по убыванию") or _("по возрастанию"))
 end
 
 -- Открыть чистый список книг (из меню библиотеки).
@@ -1465,8 +1412,12 @@ function AuthorToday:buildSettingsItems()
     }
     -- тумблеры трёх полок: одинаковая логика, разные подписи (SHELF_LABELS).
     -- ВАЖНО: фиктивная переменная цикла «for _, …» затеняет gettext-«_» в теле
-    -- (вызов _() падает: number is not callable), поэтому одна переменная цикла.
-    for shelf_state in ipairs({ "Reading", "Saved", "Finished" }) do
+    -- (вызов _() падает: number is not callable), а «for key in ipairs» даёт
+    -- индексы 1..3 вместо значений — получалось «Полка %1» без названия
+    -- полки. Поэтому числовой цикл: значение берётся по индексу.
+    local shelf_keys = { "Reading", "Saved", "Finished" }
+    for shelf_index = 1, #shelf_keys do
+        local shelf_state = shelf_keys[shelf_index]
         items[#items + 1] = {
             text = T(_("Полка %1: %2"), SHELF_LABELS[shelf_state],
                 shelves[shelf_state] and _("синхронизировать") or _("пропускать")),
@@ -1977,78 +1928,6 @@ function AuthorToday:syncOneWork(lib_work, stats)
 
     -- ошибки отдельных глав не считаем фатальными: книга скачана (возможно, частично)
     return true, nil
-end
-
--- ------------------------------------------------------------------
--- Сбор жанров библиотеки с сервера (для фильтра по жанру)
--- ------------------------------------------------------------------
-
---[[
-Жанры приходят только с /v1/work/{id}/details, поэтому для полноценного
-фильтра по жанру их нужно собрать отдельно: для каждой книги без тегов
-выполняется один запрос деталей, результат сохраняется в кеш библиотеки.
-]]
-function AuthorToday:collectGenresFromServer()
-    networkJob(function()
-        if not self:prepareSync(false) then return end
-        local lib = self:ensureLibraryState()
-        local cache = Storage:read("library_cache")
-        local works = (cache and type(cache.works) == "table") and cache.works or lib.works
-
-        local todo = {}
-        for _, work in ipairs(works) do
-            if not (work.tags and #work.tags > 0) then
-                todo[#todo + 1] = work
-            end
-        end
-        Trapper:reset()
-
-        if #todo == 0 then
-            showInfo(_("Жанры всех книг уже известны."), 4)
-            return
-        end
-
-        UIManager:show(ConfirmBox:new{
-            text = T(_("Для сбора жанров будет выполнено %1 запросов к сайту (по одному на книгу) — это может занять несколько минут. Запустить?"), #todo),
-            ok_text = _("Собрать"),
-            cancel_text = _("Отмена"),
-            ok_callback = function()
-                networkJob(function()
-                    if not self:prepareSync(false) then return end
-                    local collected, failed = 0, 0
-                    for index, work in ipairs(todo) do
-                        Trapper:info(T(_("Author.Today: жанры %1/%2 — %3"),
-                            index, #todo, work.title or tostring(work.id)))
-                        local result = Client:getWorkDetails(tostring(work.id))
-                        if result.ok then
-                            local details = result.details
-                            work.tags = details.tags or {}
-                            -- заодно дополняем данные для сортировок/фильтров
-                            work.workForm = work.workForm or details.workForm
-                            work.seriesTitle = work.seriesTitle or details.seriesTitle
-                            work.seriesOrder = work.seriesOrder or details.seriesOrder
-                            if work.isFinished == nil then
-                                work.isFinished = details.isFinished
-                            end
-                            work.lastUpdateTime = work.lastUpdateTime
-                                or details.lastUpdateTime
-                            collected = collected + 1
-                        else
-                            failed = failed + 1
-                        end
-                    end
-                    cache = Storage:read("library_cache")
-                    if cache and type(cache.works) == "table" then
-                        -- work — те же таблицы, что в кеше: сохраняем обновлённый кеш
-                        Storage:write("library_cache", cache)
-                    end
-                    Trapper:reset()
-                    self:refreshMenu()
-                    showInfo(T(_("Жанры собраны для %1 книг, ошибок: %2."), collected, failed), 5)
-                end)
-            end,
-        })
-    end)
 end
 
 return AuthorToday

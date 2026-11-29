@@ -19,7 +19,8 @@ ATUtils.lua — чистая логика плагина author_today.koplugin (
   - diffChapters              — список глав для скачивания (новые/изменённые,
                                 сверка по дате изменения и meta.json)
   - crc32                     — zlib-crc32 для meta.json кеша глав
-  - sortWorks / workMatchesQuery — сортировки (6 режимов) и единый поиск
+  - sortWorks / workMatchesQuery — сортировки (6 режимов, направление
+                                asc/desc) и единый поиск
   - safeFilename / lower / trim / chapterCachePath — мелкие помощники
 
 Расшифровка: сервер отдаёт текст главы посимвольно (по UTF-16 единицам)
@@ -641,7 +642,7 @@ end
 ---------------------------------------------------------------
 
 --[[
-Стабильная сортировка списка работ по ключу sort_key:
+Стабильная сортировка списка работ по ключу sort_key и направлению sort_dir:
   "last_read" — по последним прочитанным (lastReadTime);
   "updated"   — по дате обновления автором (lastUpdateTime);
   "added"     — по дате добавления в библиотеку (addedToLibraryTime);
@@ -649,12 +650,13 @@ end
   "author"    — по автору (затем названию);
   "series"    — по циклу (seriesTitle, затем порядку и названию).
 
-Работы без значения даты/поля ставятся в конец в исходном порядке.
-Даты приходят строками ISO — лексикографический порядок совпадает
-с хронологическим; по датам сортировка убывающая (свежее сверху, как
-на сайте), по текстовым полям — возрастающая. Исходный список не меняется.
+Направление: "desc" — по убыванию, "asc" — по возрастанию, nil — по умолчанию
+(даты — по убыванию: свежее сверху, как на сайте; текстовые поля — по
+возрастанию: А→Я). Работы без значения даты/поля ставятся в конец в исходном
+порядке при обоих направлениях; порядок книг внутри цикла не переворачивается.
+Исходный список не меняется.
 ]]
-function ATUtils.sortWorks(works, sort_key)
+function ATUtils.sortWorks(works, sort_key, sort_dir)
     local shown = {}
     for _, work in ipairs(works) do shown[#shown + 1] = work end
 
@@ -662,26 +664,22 @@ function ATUtils.sortWorks(works, sort_key)
     local order = {}
     for i, work in ipairs(shown) do order[work] = i end
 
-    -- дата-сортировка убывающая; без даты — в конец; равные — исходный порядок
-    local function cmp_dates_desc(a, b, keys)
+    local dates_desc = sort_dir ~= "asc"   -- даты: по умолчанию убывание
+    local texts_desc = sort_dir == "desc"  -- тексты: убывание только явно
+
+    -- дата-сортировка; без даты — в конец при любом направлении
+    local function cmp_dates(a, b, keys)
         local va, vb = nil, nil
         for _, key in ipairs(keys) do
             va = va or a[key]
             vb = vb or b[key]
         end
-        if va and vb and va ~= vb then return va > vb end
+        if va and vb and va ~= vb then
+            if dates_desc then return va > vb else return va < vb end
+        end
         if va and not vb then return true end   -- у b нет даты: b в конец
         if not va and vb then return false end
         return nil                              -- равенство/оба nil: исходный порядок
-    end
-
-    local function cmp_text(a, b, keys)
-        local va, vb = "", ""
-        for _, key in ipairs(keys) do
-            va = va .. tostring(a[key] or "")
-            vb = vb .. tostring(b[key] or "")
-        end
-        return ATUtils.lower(va) < ATUtils.lower(vb)
     end
 
     if sort_key == "last_read" or sort_key == "updated" or sort_key == "added" then
@@ -689,7 +687,7 @@ function ATUtils.sortWorks(works, sort_key)
             or sort_key == "updated" and { "lastUpdateTime", "lastModificationTime" }
             or { "addedToLibraryTime" }
         table.sort(shown, function(a, b)
-            local result = cmp_dates_desc(a, b, keys)
+            local result = cmp_dates(a, b, keys)
             if result ~= nil then return result end
             -- равные даты/обе nil — сохраняем исходный порядок
             return order[a] < order[b]
@@ -699,18 +697,27 @@ function ATUtils.sortWorks(works, sort_key)
             local sa, sb = tostring(a.seriesTitle or ""), tostring(b.seriesTitle or "")
             if sa == "" and sb ~= "" then return false end  -- без цикла — в конец
             if sb == "" and sa ~= "" then return true end
-            if sa ~= sb then return ATUtils.lower(sa) < ATUtils.lower(sb) end
+            if sa ~= sb then
+                local la, lb = ATUtils.lower(sa), ATUtils.lower(sb)
+                if texts_desc then return la > lb else return la < lb end
+            end
             local na, nb = tonumber(a.seriesOrder) or 0, tonumber(b.seriesOrder) or 0
-            if na ~= nb then return na < nb end
+            if na ~= nb then return na < nb end  -- порядок книг внутри цикла сохраняется
             return order[a] < order[b]
         end)
     elseif sort_key == "title" then
-        table.sort(shown, function(a, b) return cmp_text(a, b, { "title" }) end)
+        table.sort(shown, function(a, b)
+            local va, vb = ATUtils.lower(tostring(a.title or "")), ATUtils.lower(tostring(b.title or ""))
+            if texts_desc then return va > vb else return va < vb end
+        end)
     else -- "author" и значение по умолчанию
         table.sort(shown, function(a, b)
             local fa, fb = ATUtils.lower(a.authorFIO or ""), ATUtils.lower(b.authorFIO or "")
-            if fa ~= fb then return fa < fb end
-            return ATUtils.lower(a.title or "") < ATUtils.lower(b.title or "")
+            if fa ~= fb then
+                if texts_desc then return fa > fb else return fa < fb end
+            end
+            local ta, tb = ATUtils.lower(a.title or ""), ATUtils.lower(b.title or "")
+            if texts_desc then return ta > tb else return ta < tb end
         end)
     end
     return shown

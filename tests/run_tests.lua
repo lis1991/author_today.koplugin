@@ -360,9 +360,9 @@ check("lower ascii", ATUtils.lower("AbC") == "abc")
 
 group("Сортировки библиотеки")
 
-local function ids_of(works, key)
+local function ids_of(works, key, dir)
     local out = {}
-    for _, w in ipairs(ATUtils.sortWorks(works, key)) do out[#out + 1] = tostring(w.id) end
+    for _, w in ipairs(ATUtils.sortWorks(works, key, dir)) do out[#out + 1] = tostring(w.id) end
     return table.concat(out, ",")
 end
 
@@ -387,6 +387,20 @@ check("sort author: по автору, затем названию", ids_of(lib_
 check("sort series: по циклу и порядку, без цикла в конец", ids_of(lib_works, "series") == "4,1,2,3",
     ids_of(lib_works, "series"))
 check("sortWorks не меняет исходный список", lib_works[1].id == 1)
+
+-- направление сортировки: asc переворачивает порядок, без даты — всё равно в конец
+check("sort last_read asc: старые чтения сверху, без даты в конец",
+    ids_of(lib_works, "last_read", "asc") == "1,2,3,4", ids_of(lib_works, "last_read", "asc"))
+check("sort updated asc: старые обновления сверху",
+    ids_of(lib_works, "updated", "asc") == "4,2,1,3", ids_of(lib_works, "updated", "asc"))
+check("sort added asc: старые добавления сверху",
+    ids_of(lib_works, "added", "asc") == "4,1,2,3", ids_of(lib_works, "added", "asc"))
+check("sort title desc: Я→А", ids_of(lib_works, "title", "desc") == "4,3,1,2",
+    ids_of(lib_works, "title", "desc"))
+check("sort author desc: Я→А по автору и названию", ids_of(lib_works, "author", "desc") == "4,2,3,1",
+    ids_of(lib_works, "author", "desc"))
+check("sort series desc: циклы Я→А, порядок книг внутри цикла сохранён",
+    ids_of(lib_works, "series", "desc") == "1,4,2,3", ids_of(lib_works, "series", "desc"))
 
 group("Единый поиск")
 
@@ -729,16 +743,41 @@ local menu_builds = {
     { "buildSettingsItems", function() return plugin:buildSettingsItems() end },
     { "buildAccountItems", function() return plugin:buildAccountItems() end },
     { "buildLibraryItems", function() return plugin:buildLibraryItems() end },
+    { "buildShelfItems", function() return plugin:buildShelfItems() end },
+    { "buildSortItems", function() return plugin:buildSortItems() end },
+    { "buildStatusFilterItems", function() return plugin:buildStatusFilterItems() end },
     { "buildLibraryListItems", function() return plugin:buildLibraryListItems() end },
     { "buildDownloadedItems", function() return plugin:buildDownloadedItems() end },
-    { "buildFormFilterItems", function() return plugin:buildFormFilterItems() end },
-    { "buildGenreFilterItems", function() return plugin:buildGenreFilterItems() end },
-    { "buildStatusFilterItems", function() return plugin:buildStatusFilterItems() end },
 }
 for _, build in ipairs(menu_builds) do
     local ok, built = pcall(build[2])
     check("меню строится: " .. build[1], ok and type(built) == "table", tostring(built))
 end
+
+-- Регрессия «исчезло название полок в настройках» («Полка %1: пропускать»):
+-- незаполненные шаблоны «%1»/«%2» не должны попадать в подписи пунктов ни
+-- одного меню (источник бага — «for key in ipairs» даёт индексы, не значения).
+for _, build in ipairs(menu_builds) do
+    local ok, built = pcall(build[2])
+    if ok and type(built) == "table" then
+        local leftover
+        for _, item in ipairs(built) do
+            local text = tostring(item.text or "")
+            if text:find("%%1") or text:find("%%2") then leftover = text end
+        end
+        check("нет незаполненных шаблонов в " .. build[1], leftover == nil, tostring(leftover))
+    end
+end
+
+-- В настройках тумблеры полок подписаны именами полок (SHELF_LABELS).
+local settings_text = {}
+for _, item in ipairs(plugin:buildSettingsItems()) do
+    settings_text[#settings_text + 1] = tostring(item.text)
+end
+settings_text = table.concat(settings_text, "\n")
+check("в настройках есть тумблер «Читаю»", settings_text:find("«Читаю»", 1, true) ~= nil)
+check("в настройках есть тумблер «Сохранённые»", settings_text:find("«Сохранённые»", 1, true) ~= nil)
+check("в настройках есть тумблер «Прочитанные»", settings_text:find("«Прочитанные»", 1, true) ~= nil)
 
 -- Регрессия «Меню "синхронизировать полки с сайта" убрать».
 local root_items = plugin:buildMainMenuItems()
@@ -752,7 +791,10 @@ check("в корневом меню есть «Моя библиотека»",
 check("в корневом меню есть «Настройки»",
     root_text:find("Настройки", 1, true) ~= nil)
 
--- Новое меню библиотеки: вид без списка книг, «Открыть список» внизу.
+-- Меню библиотеки: компактные строки-открытия подменю, «Открыть список» внизу.
+-- Регрессии: «убрать фильтры формы и жанра из библиотеки», «у полки и
+-- сортировки пропало подменю» (встроенные строки-радио раздували меню
+-- на два экрана).
 local lib_menu = plugin:buildLibraryItems()
 local lib_text = {}
 for _, item in ipairs(lib_menu) do lib_text[#lib_text + 1] = tostring(item.text) end
@@ -765,9 +807,22 @@ for _, item in ipairs(lib_menu) do
     if text:find("[   ] ", 1, true) or text:find("[v] ", 1, true) then has_book_row = true end
 end
 check("в меню библиотеки нет строк книг", not has_book_row)
-check("полки в меню библиотеки (строки-радио)", lib_text:find("«Читаю»", 1, true) ~= nil)
-check("сортировки в меню библиотеки (строки-радио)",
-    lib_text:find("по дате обновления автором", 1, true) ~= nil)
+check("в меню библиотеки есть строка «Полка:»", lib_text:find("Полка: ", 1, true) ~= nil)
+check("в меню библиотеки есть строка «Сортировка:»", lib_text:find("Сортировка: ", 1, true) ~= nil)
+check("в меню библиотеки нет фильтра «Форма:»", lib_text:find("Форма: ", 1, true) == nil)
+check("в меню библиотеки нет фильтра «Жанр:»", lib_text:find("Жанр: ", 1, true) == nil)
+
+-- Подменю сортировки: 6 ключей + направление (по возрастанию/по убыванию).
+plugin._lib = nil
+local sort_menu = plugin:buildSortItems()
+local sort_text = {}
+for _, item in ipairs(sort_menu) do sort_text[#sort_text + 1] = tostring(item.text) end
+sort_text = table.concat(sort_text, "\n")
+check("в подменю сортировки есть ключ «по циклу»", sort_text:find("по циклу", 1, true) ~= nil)
+check("в подменю сортировки есть «По возрастанию»",
+    sort_text:find("По возрастанию", 1, true) ~= nil)
+check("в подменю сортировки есть «По убыванию»",
+    sort_text:find("По убыванию", 1, true) ~= nil)
 
 -- Чистый список книг: сводка + строки книг (по кешу библиотеки).
 Storage:write("library_cache", { works = {
@@ -807,8 +862,8 @@ if rendered_root then
     check("настоящее закрытие окна разбирает стек меню", plugin._menu_stack == nil)
 end
 
--- Навигация: «Моя библиотека» открывает меню вида; выбор полки-радио
--- перерисовывает меню, не закрывая его и не возвращая назад.
+-- Навигация: «Моя библиотека» открывает меню вида; строка «Полка: …»
+-- открывает подменю полок, выбор полки возвращается в меню библиотеки.
 plugin._lib = nil
 plugin:showMainMenu()
 rendered_root = plugin._menu_container[1]
@@ -819,19 +874,91 @@ end
 rendered_root:selectItem(lib_entry)
 check("меню библиотеки открыто уровнем выше", plugin._menu_stack ~= nil
     and #plugin._menu_stack == 2)
-local saved_row
+local shelf_row
 for _, item in ipairs(plugin._menu_container[1].item_table) do
-    if tostring(item.text):find("«Сохранённые»") then saved_row = item end
+    if tostring(item.text):find("Полка: ") then shelf_row = item end
 end
-if saved_row then
-    saved_row.callback()
-    check("выбор полки сохраняет меню библиотеки", plugin._menu_stack ~= nil
-        and #plugin._menu_stack == 2)
-    check("полка «Сохранённые» выбрана", plugin._lib and plugin._lib.filter == "Saved")
+if shelf_row then
+    shelf_row.callback()
+    check("строка «Полка:» открывает подменю", plugin._menu_stack ~= nil
+        and #plugin._menu_stack == 3)
+    local saved_row
+    for _, item in ipairs(plugin._menu_container[1].item_table) do
+        if tostring(item.text):find("«Сохранённые»") then saved_row = item end
+    end
+    if saved_row then
+        saved_row.callback()
+        check("выбор полки возвращает в меню библиотеки", plugin._menu_stack ~= nil
+            and #plugin._menu_stack == 2)
+        check("полка «Сохранённые» выбрана", plugin._lib and plugin._lib.filter == "Saved")
+    else
+        check("строка-радио «Сохранённые» найдена в подменю полок", false)
+    end
 else
-    check("строка-радио «Сохранённые» найдена в меню библиотеки", false)
+    check("строка «Полка:» найдена в меню библиотеки", false)
 end
 plugin:closeMenu()
+
+-- Регрессии «фильтрация по статусу не работает» и «сортировки не происходит»:
+-- точный сценарий пользователя — на полке «Читаю» N книг, из них часть
+-- онгоинги; из мобильного API приходит isFinished (WorkMetaInfo), при входе
+-- по кукам статус известен только для скачанных книг, и isFinished == nil —
+-- это «статус неизвестен», а не «онгоинг» (прежде фильтр показывал все
+-- книги подряд).
+local works_fixture = {
+    { id = 2000, title = "Полочная книга", authorFIO = "Автор",
+      inLibraryState = "Saved", isFinished = false,
+      addedToLibraryTime = "2024-06-06", lastUpdateTime = "2024-06-07" },
+}
+local status_plan = { false, false, false, false, false, true, true, nil, nil, nil }
+local added_plan = { "2024-01-05", "2025-03-01", "2023-07-07", nil, "2025-01-01",
+    "2024-11-11", "2022-02-02", "2024-04-04", "2025-05-05", "2023-09-09" }
+local updated_plan = { "2025-01-10", "2024-06-06", "2025-03-03", nil, "2024-12-12",
+    "2025-02-20", "2023-03-03", "2024-10-10", "2025-06-06", "2023-01-01" }
+for i = 1, 10 do
+    works_fixture[#works_fixture + 1] = {
+        id = 1000 + i,
+        title = string.format("Книга %02d", i),
+        authorFIO = "Автор",
+        inLibraryState = "Reading",
+        isFinished = status_plan[i],
+        addedToLibraryTime = added_plan[i],
+        lastUpdateTime = updated_plan[i],
+    }
+end
+Storage:write("library_cache", { works = works_fixture, cached_at = os.time() })
+plugin._lib = nil
+plugin:ensureLibraryState().filter = "Reading" -- сценарий пользователя: полка «Читаю»
+
+local function shown_ids()
+    local out = {}
+    for _, view in ipairs(plugin:filteredLibraryWorks()) do out[#out + 1] = tostring(view.id) end
+    return table.concat(out, ",")
+end
+
+check("полка «Читаю»: 10 книг (книга с другой полки не показана)",
+    #plugin:filteredLibraryWorks() == 10, tostring(#plugin:filteredLibraryWorks()))
+plugin._lib.filter_status = "ongoing"
+local ongoing = plugin:filteredLibraryWorks()
+check("онгоинг: только известные не-завершённые (5; неизвестные не считаются)",
+    #ongoing == 5, "показано: " .. tostring(#ongoing))
+plugin._lib.filter_status = "finished"
+check("завершённые: 2", #plugin:filteredLibraryWorks() == 2)
+plugin._lib.filter_status = nil
+
+plugin._lib.sort = "added"
+check("сортировка по дате добавления: новые сверху (по умолчанию)",
+    shown_ids() == "1009,1002,1005,1006,1008,1001,1010,1003,1007,1004", shown_ids())
+plugin._lib.sort_dir = "asc"
+check("сортировка по дате добавления, по возрастанию: старые сверху",
+    shown_ids() == "1007,1003,1010,1001,1008,1006,1005,1002,1009,1004", shown_ids())
+plugin._lib.sort_dir = nil
+plugin._lib.sort = "updated"
+check("сортировка по дате обновления: без даты — в конец",
+    shown_ids() == "1009,1003,1006,1001,1005,1008,1002,1007,1010,1004", shown_ids())
+plugin._lib.sort = "last_read"
+check("last_read без данных: сохраняется исходный порядок",
+    shown_ids() == "1001,1002,1003,1004,1005,1006,1007,1008,1009,1010", shown_ids())
 
 -- уборка за разделом
 Storage:write("library_cache", nil)
