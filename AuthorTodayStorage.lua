@@ -1,18 +1,30 @@
 --[[
-AuthorTodayStorage.lua — настройки и локальный манифест плагина author_today.koplugin.
+AuthorTodayStorage.lua — настройки, манифест скачанных книг и кеш плагина
+author_today.koplugin.
 
-Всё хранится в LuaSettings-файле {settings dir}/author_today.lua:
+Настройки и манифест — в LuaSettings-файле {settings dir}/author_today.lua:
   - учётные данные аккаунта (логин/пароль/токен/cookies);
   - глобальные настройки (полки, режим обновления, картинки, автосинк, папка);
   - манифест скачанных книг works = { [workId] = {...} }.
 
 Per-book переопределения (update_mode / add_cover / add_images) хранятся в записи
 книги: если не заданы, берётся глобальный параметр (см. workSetting).
+
+Кеш скачивания (временные данные, см. getCacheDir):
+  {cache}/{workId}/{chapterId}.html — HTML скачанных глав;
+  {cache}/{workId}/cover.img       — обложка;
+  {cache}/{workId}/meta.json       — метаданные глав для сверки обновлений:
+      { [chapterId] = { crc32, update_time, text_length, title } } —
+      crc32 скачанного HTML и время последнего изменения главы на сайте.
+
+FB2-книги (готовый результат) лежат в обычной папке загрузки —
+см. getDownloadFolder.
 ]]
 
 local DataStorage_ok, DataStorage = pcall(require, "datastorage")
 local logger_ok, logger = pcall(require, "logger")
 if not logger_ok then logger = { dbg = function() end, err = function() end } end
+local ATJson = require("ATJson")
 
 local AuthorTodayStorage = {
     SETTINGS_FILE = "author_today.lua",
@@ -139,6 +151,170 @@ function AuthorTodayStorage:getDownloadFolder()
         end
     end
     return folder
+end
+
+-- ------------------------------------------------------------------
+-- Кеш скачивания (временные данные: HTML глав, обложка, meta.json)
+-- ------------------------------------------------------------------
+
+function AuthorTodayStorage:_ensureDir(path)
+    local lfs_ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if lfs_ok then
+        local parts = {}
+        for part in path:gmatch("[^/]+") do parts[#parts + 1] = part end
+        local current = path:sub(1, 1) == "/" and "" or nil
+        for _, part in ipairs(parts) do
+            current = current and (current .. "/" .. part) or part
+            pcall(lfs.mkdir, current)
+        end
+        return true
+    end
+    -- вне KOReader (тесты): mkdir -p
+    if path and path ~= "" then
+        os.execute("mkdir -p '" .. path:gsub("'", "'") .. "'")
+    end
+    return false
+end
+
+function AuthorTodayStorage:_writeFile(path, data)
+    local file = io.open(path, "wb")
+    if not file then return false end
+    file:write(data)
+    file:close()
+    return true
+end
+
+function AuthorTodayStorage:_readFile(path)
+    local file = io.open(path, "rb")
+    if not file then return nil end
+    local data = file:read("*a")
+    file:close()
+    return data
+end
+
+-- Корневая папка кеша (semantics «temp»: можно чистить без потери книг).
+function AuthorTodayStorage:getCacheDir()
+    if DataStorage_ok then
+        return DataStorage:getDataDir() .. "/cache/author_today"
+    end
+    return (os.getenv("TMPDIR") or "/tmp") .. "/author_today_cache"
+end
+
+function AuthorTodayStorage:getWorkCacheDir(work_id)
+    return self:getCacheDir() .. "/" .. tostring(work_id)
+end
+
+--[[
+Загружает meta.json книги: { [chapterId] = { crc32, update_time, text_length, title } }.
+Файл может отсутствовать (старая установка) — возвращается пустая таблица.
+]]
+function AuthorTodayStorage:loadWorkMeta(work_id)
+    local raw = self:_readFile(self:getWorkCacheDir(work_id) .. "/meta.json")
+    if not raw then return {} end
+    local ok, decoded = pcall(ATJson.decode, raw)
+    if not ok or type(decoded) ~= "table" or type(decoded.chapters) ~= "table" then
+        return {}
+    end
+    return decoded.chapters
+end
+
+function AuthorTodayStorage:saveWorkMeta(work_id, chapters_meta)
+    local dir = self:getWorkCacheDir(work_id)
+    self:_ensureDir(dir)
+    local payload = { version = 1, work_id = tostring(work_id), saved_at = os.time(), chapters = chapters_meta or {} }
+    self:_writeFile(dir .. "/meta.json", ATJson.encode(payload))
+end
+
+-- Список файлов/папок каталога (без "." и ".."); nil, если каталог недоступен.
+-- lfs.dir возвращает итератор, а не таблицу — собираем список вручную.
+function AuthorTodayStorage:_listDir(path)
+    local lfs_ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not lfs_ok then return nil end
+    local ok, iter, state = pcall(lfs.dir, path)
+    if not ok or type(iter) ~= "function" then return nil end
+    local list = {}
+    for entry in iter, state do
+        if entry ~= "." and entry ~= ".." then list[#list + 1] = entry end
+    end
+    return list
+end
+
+function AuthorTodayStorage:_isDir(path)
+    local lfs_ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if lfs_ok then
+        return lfs.attributes(path, "mode") == "directory"
+    end
+    return self:_listDir(path) ~= nil
+end
+
+-- Рекурсивное удаление каталога (в KOReader lfs, в тестах os.remove/rm).
+function AuthorTodayStorage:_removeDir(path)
+    local entries = self:_listDir(path)
+    if entries == nil then return end
+    local lfs_ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    for _, entry in ipairs(entries) do
+        local full = path .. "/" .. entry
+        local is_dir = false
+        if lfs_ok then
+            is_dir = lfs.attributes(full, "mode") == "directory"
+        else
+            is_dir = self:_listDir(full) ~= nil
+        end
+        if is_dir then
+            self:_removeDir(full)
+        else
+            pcall(os.remove, full)
+        end
+    end
+    if lfs_ok then
+        pcall(lfs.rmdir, path)
+    else
+        os.execute("rmdir '" .. path:gsub("'", "'\\''") .. "' 2>/dev/null")
+    end
+end
+
+-- Удаляет кеш книги (HTML глав, обложку, meta.json).
+function AuthorTodayStorage:removeWorkCache(work_id)
+    self:_removeDir(self:getWorkCacheDir(work_id))
+end
+
+--[[
+Миграция старого кеша (HTML главы и cover.img лежали в
+{download_folder}/{workId}/ рядом с книгой) в папку кеша.
+Заодно строит meta.json с crc32 скачанных глав (update_time неизвестен —
+изменения отслеживаются по text_length). Возвращает true, если миграция была.
+]]
+function AuthorTodayStorage:migrateWorkCache(work_id)
+    local ATUtils_ok, ATUtils = pcall(require, "ATUtils")
+    local old_dir = self:getDownloadFolder() .. "/" .. tostring(work_id)
+    local new_dir = self:getWorkCacheDir(work_id)
+    if not self:_isDir(old_dir) then return false end
+
+    local meta = self:loadWorkMeta(work_id)
+    local moved = false
+    self:_ensureDir(new_dir)
+    for _, entry in ipairs(self:_listDir(old_dir) or {}) do
+        if entry ~= "meta.json" then
+            local source = old_dir .. "/" .. entry
+            local data = self:_readFile(source)
+            if data then
+                self:_writeFile(new_dir .. "/" .. entry, data)
+                pcall(os.remove, source)
+                moved = true
+                -- глава: восстанавливаем метаданные по имени файла {id}.html
+                local chapter_id = entry:match("^(%d+)%.html$")
+                if chapter_id and ATUtils_ok and ATUtils.crc32 and not meta[chapter_id] then
+                    meta[chapter_id] = { crc32 = ATUtils.crc32(data) }
+                end
+            end
+        end
+    end
+    -- старую папку удаляем, если опустела
+    self:_removeDir(old_dir)
+    if moved or next(meta) ~= nil then
+        self:saveWorkMeta(work_id, meta)
+    end
+    return moved
 end
 
 return AuthorTodayStorage
