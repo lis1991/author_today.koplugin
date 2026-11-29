@@ -11,7 +11,9 @@ Per-book переопределения (update_mode / add_cover / add_images) �
 книги: если не заданы, берётся глобальный параметр (см. workSetting).
 
 Кеш скачивания (временные данные, см. getCacheDir):
-  {cache}/{workId}/{chapterId}.html — HTML скачанных глав;
+  {cache}/{workId}/{chapterId}.html.cache — HTML скачанных глав (расширение
+      .html.cache, а не .html: сканеры книг PocketBook считали служебные
+      файлы «новыми книгами»);
   {cache}/{workId}/cover.img       — обложка;
   {cache}/{workId}/meta.json       — метаданные глав для сверки обновлений:
       { [chapterId] = { crc32, update_time, text_length, title } } —
@@ -51,6 +53,7 @@ local AuthorTodayStorage = {
         download_folder = nil,       -- вычисляется лениво (см. getDownloadFolder)
         works = {},                  -- манифест скачанных книг
         library_cache = nil,         -- { works = {...}, cached_at = os.time() } — список библиотеки для браузера
+        genres_cache = nil,          -- { fetched_at, items = { {id, title} } } — каталог жанров /v1/work/genres
         selected_works = {},         -- { [workId] = true } — отметки «синхронизировать отмеченные»
         library_last_sync = nil,
     },
@@ -320,11 +323,12 @@ function AuthorTodayStorage:migrateWorkCache(work_id)
             local source = old_dir .. "/" .. entry
             local data = self:readFile(source)
             if data then
-                self:writeFile(new_dir .. "/" .. entry, data)
+                -- главы {id}.html переименовываем в {id}.html.cache при переносе
+                local chapter_id = entry:match("^(%d+)%.html$")
+                local target_name = chapter_id and (chapter_id .. ".html.cache") or entry
+                self:writeFile(new_dir .. "/" .. target_name, data)
                 pcall(os.remove, source)
                 moved = true
-                -- глава: восстанавливаем метаданные по имени файла {id}.html
-                local chapter_id = entry:match("^(%d+)%.html$")
                 if chapter_id and not meta[chapter_id] then
                     meta[chapter_id] = { crc32 = ATUtils.crc32(data) }
                 end
@@ -337,6 +341,35 @@ function AuthorTodayStorage:migrateWorkCache(work_id)
         self:saveWorkMeta(work_id, meta)
     end
     return moved
+end
+
+--[[
+Переименовывает главы старого кеша {id}.html в {id}.html.cache: сканеры книг
+(PocketBook) принимали .html-файлы кеша за книги. Вызывается при синхронизации
+книги, до чтения кеша. Возвращает число переименованных файлов.
+]]
+function AuthorTodayStorage:migrateChapterExtensions(work_id)
+    local dir = self:getWorkCacheDir(work_id)
+    if not self:isDir(dir) then return 0 end
+    local renamed = 0
+    for _, entry in ipairs(self:listDir(dir) or {}) do
+        local chapter_id = entry:match("^(%d+)%.html$")
+        if chapter_id then
+            local source = dir .. "/" .. entry
+            local target = dir .. "/" .. chapter_id .. ".html.cache"
+            if os.rename(source, target) then
+                renamed = renamed + 1
+            else
+                -- os.rename не всегда доступен (не все сборки Lua) — копия+удаление
+                local data = self:readFile(source)
+                if data and self:writeFile(target, data) then
+                    pcall(os.remove, source)
+                    renamed = renamed + 1
+                end
+            end
+        end
+    end
+    return renamed
 end
 
 return AuthorTodayStorage

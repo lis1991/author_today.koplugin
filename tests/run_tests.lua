@@ -438,7 +438,17 @@ group("Прочее")
 
 check("safeFilename", ATUtils.safeFilename('Книга: "Т" *1* ?') == "Книга_ _Т_ _1_ _")
 check("safeFilename trims dots", ATUtils.safeFilename("..name..") == "name")
-check("chapterCachePath", ATUtils.chapterCachePath("/books", 12, 34) == "/books/12/34.html")
+check("chapterCachePath", ATUtils.chapterCachePath("/books", 12, 34) == "/books/12/34.html.cache")
+
+-- распознавание готовой FB2 с сервера: XML — да, страница отказа — нет
+check("looksLikeFb2: xml-начало",
+    ATUtils.looksLikeFb2('<?xml version="1.0" encoding="utf-8"?>\n<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">x') == true)
+check("looksLikeFb2: сразу FictionBook",
+    ATUtils.looksLikeFb2('<FictionBook xmlns="x">y</FictionBook>') == true)
+check("looksLikeFb2: html-страница отказа",
+    ATUtils.looksLikeFb2('<!DOCTYPE html><html><head><title>Ошибка</title></head><body>доступ ограничен</body></html>') == false)
+check("looksLikeFb2: пустой/короткий ответ", ATUtils.looksLikeFb2("<a>") == false
+    and ATUtils.looksLikeFb2(nil) == false)
 check("decodeJSString", ATUtils.decodeJSString("a\\nb\\u0041") == "a\nbA")
 
 group("JSON-кодек")
@@ -564,8 +574,18 @@ Storage:writeFile(download_dir .. "/" .. META_WORK .. "/cover.img", "COVERBYTES"
 
 local migrated = Storage:migrateWorkCache(META_WORK)
 check("migration: файлы перенесены", migrated == true)
-check("migration: глава в новой папке",
-    Storage:readFile(cache_dir .. "/111.html") == "<p>старая глава</p>")
+check("migration: глава в новой папке под .html.cache",
+    Storage:readFile(cache_dir .. "/111.html.cache") == "<p>старая глава</p>"
+    and Storage:readFile(cache_dir .. "/111.html") == nil)
+
+-- регрессия «PocketBook считает html кеша книгами»: старые имена файлов
+-- в кеше переименовываются миграцией расширений
+Storage:writeFile(cache_dir .. "/222.html", "<p>ещё глава</p>")
+local renamed = Storage:migrateChapterExtensions(META_WORK)
+check("migrateChapterExtensions: переименована 1 глава", renamed == 1, tostring(renamed))
+check("migrateChapterExtensions: новое имя на месте",
+    Storage:readFile(cache_dir .. "/222.html.cache") == "<p>ещё глава</p>"
+    and Storage:readFile(cache_dir .. "/222.html") == nil)
 check("migration: обложка в новой папке",
     Storage:readFile(cache_dir .. "/cover.img") == "COVERBYTES")
 check("migration: meta.json построен с crc32",
@@ -746,6 +766,8 @@ local menu_builds = {
     { "buildShelfItems", function() return plugin:buildShelfItems() end },
     { "buildSortItems", function() return plugin:buildSortItems() end },
     { "buildStatusFilterItems", function() return plugin:buildStatusFilterItems() end },
+    { "buildFormFilterItems", function() return plugin:buildFormFilterItems() end },
+    { "buildGenreFilterItems", function() return plugin:buildGenreFilterItems() end },
     { "buildLibraryListItems", function() return plugin:buildLibraryListItems() end },
     { "buildDownloadedItems", function() return plugin:buildDownloadedItems() end },
 }
@@ -809,8 +831,67 @@ end
 check("в меню библиотеки нет строк книг", not has_book_row)
 check("в меню библиотеки есть строка «Полка:»", lib_text:find("Полка: ", 1, true) ~= nil)
 check("в меню библиотеки есть строка «Сортировка:»", lib_text:find("Сортировка: ", 1, true) ~= nil)
-check("в меню библиотеки нет фильтра «Форма:»", lib_text:find("Форма: ", 1, true) == nil)
-check("в меню библиотеки нет фильтра «Жанр:»", lib_text:find("Жанр: ", 1, true) == nil)
+-- Фильтры формы и жанра вернулись и работают через мобильный API
+-- (workForm и genreId приходят в каждой книге user-library); в cookie-режиме
+-- строки-заглушки не показываются вовсе.
+check("в меню библиотеки есть строка «Форма:» (API-режим)", lib_text:find("Форма: ", 1, true) ~= nil)
+check("в меню библиотеки есть строка «Жанр:» (API-режим)", lib_text:find("Жанр: ", 1, true) ~= nil)
+Storage:write("web_mode", true)
+plugin._lib = nil
+local cookie_lib_text = {}
+for _, item in ipairs(plugin:buildLibraryItems()) do
+    cookie_lib_text[#cookie_lib_text + 1] = tostring(item.text)
+end
+cookie_lib_text = table.concat(cookie_lib_text, "\n")
+Storage:write("web_mode", nil)
+plugin._lib = nil
+check("в cookie-режиме нет строки «Форма:»", cookie_lib_text:find("Форма: ", 1, true) == nil)
+check("в cookie-режиме нет строки «Жанр:»", cookie_lib_text:find("Жанр: ", 1, true) == nil)
+
+-- Подменю жанра: без каталога — явная кнопка загрузки (не пустая заглушка),
+-- с каталогом — радио-список жанров.
+plugin._lib = nil
+Storage:write("genres_cache", nil)
+local genre_menu_empty = plugin:buildGenreFilterItems()
+local has_fetch_button = false
+for _, item in ipairs(genre_menu_empty) do
+    if tostring(item.text):find("Загрузить список жанров") then has_fetch_button = true end
+end
+check("подменю жанра без каталога: кнопка «Загрузить список жанров»", has_fetch_button)
+Storage:write("genres_cache", { fetched_at = os.time(),
+    items = { { id = 7, title = "фэнтези" }, { id = 3, title = "Романтика" } } })
+local genre_menu = plugin:buildGenreFilterItems()
+check("подменю жанра с каталогом: «Все жанры» + жанры каталога", #genre_menu == 3,
+    "пунктов: " .. tostring(#genre_menu))
+
+-- Фильтр по жанру и форме: книги сопоставляются по genreId (WorkMetaInfo).
+Storage:write("genres_cache", { fetched_at = os.time(),
+    items = { { id = 7, title = "фэнтези" }, { id = 3, title = "Романтика" } } })
+Storage:write("library_cache", { works = {
+    { id = 1, title = "А", authorFIO = "X", inLibraryState = "Reading",
+      genreId = 7, workForm = "Novel" },
+    { id = 2, title = "Б", authorFIO = "X", inLibraryState = "Reading",
+      firstSubGenreId = 7, workForm = "Story" },
+    { id = 3, title = "В", authorFIO = "X", inLibraryState = "Reading",
+      genreId = 3, workForm = "Novel" },
+}, cached_at = os.time() })
+plugin._lib = nil
+plugin:ensureLibraryState().filter = "all"
+plugin._lib.filter_genre = 7
+local genre_match = plugin:filteredLibraryWorks()
+check("жанровый фильтр: найдены обе книги с жанром 7",
+    #genre_match == 2 and genre_match[1].id == 1 and genre_match[2].id == 2,
+    "найдено: " .. tostring(#genre_match))
+plugin._lib.filter_genre = nil
+plugin._lib.filter_form = "Novel"
+local form_match = plugin:filteredLibraryWorks()
+check("фильтр формы: только Novel", #form_match == 2
+    and form_match[1].id == 1 and form_match[2].id == 3,
+    "найдено: " .. tostring(#form_match))
+plugin._lib.filter_form = nil
+check("enrichWork: название жанра из каталога",
+    plugin:filteredLibraryWorks()[1].genre_titles and
+    plugin:filteredLibraryWorks()[1].genre_titles[1] == "фэнтези")
 
 -- Подменю сортировки: 6 ключей + направление (по возрастанию/по убыванию).
 plugin._lib = nil
@@ -962,6 +1043,7 @@ check("last_read без данных: сохраняется исходный п
 
 -- уборка за разделом
 Storage:write("library_cache", nil)
+Storage:write("genres_cache", nil)
 Storage:write("selected_works", nil)
 
 -- ------------------------------------------------------------------

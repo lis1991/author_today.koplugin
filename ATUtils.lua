@@ -773,9 +773,24 @@ function ATUtils.trim(s)
     return tostring(s or ""):match("^%s*(.-)%s*$")
 end
 
--- Полный путь к главе кеша: {folder}/{workId}/{chapterId}.html
+-- Полный путь к главе кеша: {folder}/{workId}/{chapterId}.html.cache
+-- Расширение именно .html.cache (а не .html): системные сканеры книг
+-- (PocketBook) считали служебные html-файлы кеша «новыми книгами».
 function ATUtils.chapterCachePath(folder, work_id, chapter_id)
-    return string.format("%s/%s/%s.html", folder, tostring(work_id), tostring(chapter_id))
+    return string.format("%s/%s/%s.html.cache", folder, tostring(work_id), tostring(chapter_id))
+end
+
+--[[
+Похож ли загруженный файл на FB2 (XML с корневым элементом FictionBook), а не
+на html-страницу ошибки/защиты. Используется при скачивании готовой книги
+с /v1/work/{id}/download: сервер может ответить страницей отказа — тогда
+плагин собирает файл из глав сам.
+]]
+function ATUtils.looksLikeFb2(data)
+    if type(data) ~= "string" or #data < 16 then return false end
+    local head = data:sub(1, 400)
+    return head:find("<%?xml", 1, true) ~= nil
+        or head:find("<FictionBook", 1, true) ~= nil
 end
 
 return ATUtils

@@ -658,6 +658,56 @@ function AuthorTodayClient:getUserLibraryFromWeb()
     return { ok = true, works = works }
 end
 
+-- Сырой GET (скачивание файлов сервера): { ok, status, body }.
+function AuthorTodayClient:getRaw(url, headers)
+    local result, body = self:_fetchBody({ url = url, headers = headers })
+    if not result.ok then
+        return { ok = false,
+            status = result.status,
+            error = result.error or ("HTTP " .. tostring(result.status)) }
+    end
+    return { ok = true, status = result.status, body = body }
+end
+
+--[[
+Каталог жанров сайта: GET /v1/work/genres (один запрос, кешируется в
+genres_cache). Ответ — { id, parentId, title, code, workCount }; для фильтра
+библиотеки нужны id и названия.
+]]
+function AuthorTodayClient:getGenres()
+    local result = self:getJSON(string.format("%s/v1/work/genres", self.API), self:apiHeaders())
+    if not result.ok then
+        return { ok = false, error = result.error or "Не удалось получить список жанров" }
+    end
+    local genres = {}
+    for _, genre in ipairs(type(result.data) == "table" and result.data or {}) do
+        if type(genre) == "table" and genre.id and genre.title then
+            genres[#genres + 1] = { id = tonumber(genre.id) or genre.id, title = tostring(genre.title) }
+        end
+    end
+    return { ok = true, genres = genres }
+end
+
+--[[
+Готовая FB2-книга с сервера: GET /v1/work/{id}/download?type=fb2 (один запрос
+вместо скачивания всех глав). withoutImages=true — без картинок в главах.
+Платную/недоступную книгу сервер не отдаст — тогда вызывающий код собирает
+файл из глав сам. Ответ проверяется на FB2-XML: страницей отказа сервер
+подменяет файл.
+]]
+function AuthorTodayClient:downloadWorkFB2(work_id, without_images)
+    local url = string.format("%s/v1/work/%s/download?type=fb2&withoutImages=%s",
+        self.API, tostring(work_id), without_images and "true" or "false")
+    local result = self:getRaw(url, self:apiHeaders())
+    if not result.ok then
+        return { ok = false, error = result.error or "Сервер не отдал готовую FB2" }
+    end
+    if not ATUtils.looksLikeFb2(result.body) then
+        return { ok = false, error = "Сервер вернул не FB2 — соберём файл из глав сами" }
+    end
+    return { ok = true, data = result.body }
+end
+
 function AuthorTodayClient:getWorkDetails(work_id)
     local result = self:getJSON(string.format("%s/v1/work/%s/details?recommendationsCount=0",
         self.API, tostring(work_id)), self:apiHeaders())
