@@ -9,7 +9,8 @@ run_tests.lua — простой тестовый раннер плагина au
   - расшифровка главы против эталона, снятого с author.today (tests/fixtures);
   - разбор страницы /reader/{id} (app.init readerIndex);
   - парсер HTML и сборка FB2 (сохранение текста внутри <span>, обложка, картинки);
-  - инкрементальный diff глав.
+  - инкрементальный diff глав;
+  - cookie-файл (Netscape/JSON) и карточки страницы библиотеки.
 ]]
 
 local function setup_package_path()
@@ -23,6 +24,7 @@ setup_package_path()
 
 local ATUtils = require("ATUtils")
 local ATHTMLParser = require("ATHTMLParser")
+local ATWebParse = require("ATWebParse")
 local FB2Builder = require("AuthorTodayFB2")
 
 local passed, failed = 0, 0
@@ -270,6 +272,86 @@ check("json encode payload escapes + nil skip", encoded_obj ~= nil
     encoded_obj and tostring(encoded_obj.password))
 local roundtrip_value = { a = { 1, 2, "три" }, b = false }
 check("json encode/decode roundtrip", json.decode(json.encode(roundtrip_value)).a[3] == "три")
+
+-- ------------------------------------------------------------------
+
+group("Cookie-файл: Netscape и JSON")
+
+local netscape_text = readFile("tests/fixtures/cookie_jar_netscape.txt")
+local netscape_jar = ATWebParse.parseCookieJar(netscape_text)
+check("netscape: parsed", netscape_jar.ok == true)
+check("netscape: 5 cookies of author.today (comments skipped, alien domain filtered)",
+    netscape_jar.count == 5, tostring(netscape_jar.count))
+check("netscape: has LoginCookie", netscape_jar.has_login == true)
+check("netscape: LoginCookie value",
+    netscape_jar.cookies.LoginCookie == "fake_login_cookie_value_0123456789abcdef")
+check("netscape: session cookie (expiry 0) imported",
+    netscape_jar.cookies.CSRFToken == "fake_csrf_token_value")
+check("netscape: alien domain not imported", netscape_jar.cookies == nil
+    or netscape_jar.cookies.alien_value_not_imported == nil)
+
+local json_jar_text = readFile("tests/fixtures/cookie_jar_json.json")
+local json_jar = ATWebParse.parseCookieJar(json_jar_text)
+check("json: parsed", json_jar.ok == true)
+check("json: 3 cookies of author.today", json_jar.count == 3, tostring(json_jar.count))
+check("json: has LoginCookie", json_jar.has_login == true)
+check("json: LoginCookie value", json_jar.cookies.LoginCookie == "fake_login_json_value")
+
+local no_login_jar = ATWebParse.parseCookieJar("author.today\tFALSE\t/\tFALSE\t0\tAT_RRG\tno_login_here")
+check("netscape: no LoginCookie detected", no_login_jar.ok == true and no_login_jar.has_login == false)
+
+check("empty text rejected", ATWebParse.parseCookieJar("   \n ").ok == false)
+check("garbage json rejected", ATWebParse.parseCookieJar("[broken").ok == false)
+
+group("Веб-библиотека: главная и страница полок")
+
+local home_html = readFile("tests/fixtures/homepage_logged_in.html")
+local login_name, logged_in = ATWebParse.parseHomepageLogin(home_html)
+check("homepage: logged in", logged_in == true)
+check("homepage: login extracted", login_name == "testuser", tostring(login_name))
+
+local anon_html = "<html><body><a href='/account/login'>Вход</a><a href='/top/users'>Топ</a></body></html>"
+local anon_login, anon_logged = ATWebParse.parseHomepageLogin(anon_html)
+check("homepage anonymous: not logged in", anon_logged == false and anon_login == nil,
+    tostring(anon_login))
+
+local lib_html = readFile("tests/fixtures/library_page.html")
+local lib = ATWebParse.parseLibraryPage(lib_html)
+check("library: userId extracted", lib.user_id == "42737", tostring(lib.user_id))
+check("library: active tab", lib.active_tab == "reading", tostring(lib.active_tab))
+check("library: 4 cards parsed", #lib.works == 4, tostring(#lib.works))
+
+local w1 = lib.works[1]
+check("workcard: id", w1 and w1.id == 564935, tostring(w1 and w1.id))
+check("workcard: state", w1 and w1.state == "reading")
+check("workcard: title with entity decoded", w1 and w1.title == "Тест & Книга", tostring(w1 and w1.title))
+check("workcard: authors", w1 and w1.authors == "Автор Один")
+check("workcard: cover from src, entities decoded",
+    w1 and w1.cover_url == "https://cm.author.today/content/2026/03/15/a1.jpg?width=153&height=200&rmode=max",
+    tostring(w1 and w1.cover_url))
+
+local w3 = lib.works[3]
+check("bookcard: id from attr id=\"work-…\"", w3 and w3.id == 597739, tostring(w3 and w3.id))
+check("bookcard: state saved", w3 and w3.state == "saved")
+check("bookcard: title from <a>", w3 and w3.title == "Чужая судьба", tostring(w3 and w3.title))
+check("bookcard: authors from <a>", w3 and w3.authors == "Полина Галинская", tostring(w3 and w3.authors))
+check("bookcard: cover from data-src (gif placeholder skipped)",
+    w3 and w3.cover_url == "https://cm.author.today/content/2026/05/25/b1.jpg?width=153&height=200&rmode=max",
+    tostring(w3 and w3.cover_url))
+
+local w4 = lib.works[4]
+check("bookcard: finished state", w4 and w4.state == "finished" and w4.title == "Третья книга")
+
+check("library: next page link", lib.next_page == "/u/testuser/library?page=2", tostring(lib.next_page))
+
+local empty_lib = ATWebParse.parseLibraryPage("")
+check("library: empty html no crash", empty_lib.user_id == nil and #empty_lib.works == 0
+    and empty_lib.next_page == nil)
+
+check("shelfFromState reading", ATWebParse.shelfFromState("reading") == "Reading")
+check("shelfFromState saved", ATWebParse.shelfFromState("saved") == "Saved")
+check("shelfFromState finished", ATWebParse.shelfFromState("finished") == "Finished")
+check("shelfFromState unknown", ATWebParse.shelfFromState("any") == nil)
 
 -- ------------------------------------------------------------------
 
