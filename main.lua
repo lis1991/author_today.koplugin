@@ -3,13 +3,16 @@ main.lua — точка входа KOReader-плагина author_today.koplugin
 
 Возможности (по образцу AO3Downloader.koplugin):
   - меню «Author.Today» в главном меню KOReader;
-  - «Моя библиотека»: список книг аккаунта без скачивания; сортировка
-    (по последним прочитанным, дате обновления автором, дате добавления,
-    названию, автору, циклу); фильтры (полка, форма, жанр, завершённость);
-    единый поиск по названию/автору/циклу; отметки книг для синхронизации;
-    скачивание/обновление отдельной книги прямо из списка;
-  - синхронизация: отмеченных книг или полок с сайта — всегда с подтверждением
-    и показом количества книг, «молча» ничего не скачивается;
+  - «Моя библиотека» в два шага: сначала меню вида (без списка книг) —
+    полка, сортировка (по последним прочитанным, дате обновления автором,
+    дате добавления, названию, автору, циклу), фильтры (форма, жанр,
+    завершённость), единый поиск по названию/автору/циклу, отметки книг
+    для синхронизации; внизу кнопка «Открыть список» — и уже там чистый
+    список книг без меню; тап по книге — сводка и действия;
+  - синхронизация: отмеченных книг — всегда с подтверждением и показом
+    количества книг, «молча» ничего не скачивается (полки используются
+    автосинком при старте и жестом «Author.Today: синхронизировать
+    библиотеку»);
   - инкрементальные обновления: качаются только новые и изменённые главы
     (сравнение даты изменения главы и crc32 из кеша), FB2 пересобирается
     из кеша; HTML глав и обложки хранятся во временной папке кеша
@@ -60,6 +63,7 @@ local AuthorToday = WidgetContainer:extend{
     _menu_stack = nil,      -- стек уровней меню: { { title, build } }
     _menu_container = nil,
     _menu_widget = nil,
+    _menu_item_busy = nil,  -- true между выбором пункта и его close_callback
     _lib = nil,             -- состояние браузера библиотеки (фильтр, сортировка)
     _autosync_scheduled = false,
 }
@@ -76,6 +80,13 @@ end
 -- Сообщение об ошибке с единым префиксом плагина.
 local function showError(error_text, timeout)
     showInfo(_("Author.Today: ") .. (error_text or "?"), timeout)
+end
+
+-- Неинтерактивная строка меню: заголовки секций, сводки, подсказки.
+-- ВАЖНО: не называть параметры таких функций «_» — имя _ занято gettext
+-- (см. «Ошибка построения меню» в buildSettingsItems).
+local function infoItem(text)
+    return { text = text, callback = function() end }
 end
 
 -- Распознаёт id книги из произвольной вставки: адрес страницы
@@ -128,6 +139,15 @@ local SORT_LABELS = {
 }
 
 local SORT_KEYS = { "last_read", "updated", "added", "title", "author", "series" }
+
+-- Список вариантов сортировки для меню библиотеки (и тестов).
+local function sortEntries()
+    local entries = {}
+    for _, key in ipairs(SORT_KEYS) do
+        entries[#entries + 1] = { value = key, label = SORT_LABELS[key] }
+    end
+    return entries
+end
 
 local STATUS_LABELS = {
     finished = _("Завершённые"),
@@ -307,6 +327,14 @@ end
     выполняется полным рефрешем и на e-ink не остаётся «призраков» книги;
   - Menu без width/height — по умолчанию занимает весь экран;
   - список пунктов передаётся строго в item_table (поля items у Menu нет).
+
+ВАЖНО про close_callback: Menu:onMenuSelect вызывает close_callback ПОСЛЕ
+выбора любого пункта без sub_item_table (меню при этом остаётся на экране).
+Без обёртки колбэков это закрывало бы плагин целиком при каждом действии,
+уходящем в Trapper/диалоги (синхронизация, вход, поиск) — «выкидывает из
+плагина». Поэтому каждый колбэк помечает _menu_item_busy, а close_callback
+разбирает стек только при настоящем закрытии окна (кнопка ✕, свайп, тап
+мимо меню) или когда колбэк сам уже перерисовал меню.
 ]]
 function AuthorToday:renderMenu()
     self:closeMenuWidget()
@@ -329,14 +357,21 @@ function AuthorToday:renderMenu()
     local ok, built = pcall(entry.build, self)
     if not ok or type(built) ~= "table" then
         built = {
-            {
-                text = T(_("Ошибка построения меню: %1"),
-                    ok and "неверный формат пунктов" or tostring(built)),
-                callback = function() end,
-            },
+            infoItem(T(_("Ошибка построения меню: %1"),
+                ok and "неверный формат пунктов" or tostring(built))),
         }
     end
-    for _, item in ipairs(built) do items[#items + 1] = item end
+    for _, item in ipairs(built) do
+        -- обёртка колбэка: пункт обрабатывается — меню не закрывать
+        if type(item.callback) == "function" then
+            local callback = item.callback
+            item.callback = function()
+                self._menu_item_busy = true
+                callback()
+            end
+        end
+        items[#items + 1] = item
+    end
 
     local menu_container = CenterContainer:new{
         dimen = Screen:getSize(),
@@ -350,10 +385,12 @@ function AuthorToday:renderMenu()
         is_popout = false,
         show_parent = menu_container,
     }
-    -- close_callback вызывается Menu по кнопке закрытия окна; закрываем
-    -- только «свой» контейнер (при перерисовке старый уже убран из поля).
+    -- close_callback вызывается Menu: (а) после выбора пункта — см. выше;
+    -- (б) при настоящем закрытии окна. Разбираем стек только в случае (б).
     menu.close_callback = function()
-        if self._menu_container ~= menu_container then return end
+        local item_busy = self._menu_item_busy
+        self._menu_item_busy = nil
+        if self._menu_container ~= menu_container or item_busy then return end
         self._menu_container = nil
         self._menu_widget = nil
         self._menu_stack = nil
@@ -475,12 +512,6 @@ function AuthorToday:buildMainMenuItems()
         end,
     }
     items[#items + 1] = {
-        text = _("Синхронизировать полки с сайта"),
-        callback = function()
-            self:syncLibrary()
-        end,
-    }
-    items[#items + 1] = {
         text = _("Скачать книгу по URL/ID"),
         callback = function()
             self:downloadByInputDialog()
@@ -589,7 +620,7 @@ function AuthorToday:showSyncSummary(stats, failed_titles)
 end
 
 -- ------------------------------------------------------------------
--- Синхронизация полок с сайта (с подтверждением)
+-- Синхронизация полок (автосинк и жест «синхронизировать библиотеку»)
 -- ------------------------------------------------------------------
 
 -- Единый запуск синхронизации списка книг: проверка входа → скачивание →
@@ -607,6 +638,19 @@ function AuthorToday:runSyncJob(works, mark_last_sync)
     end)
 end
 
+-- Подтверждение запуска синхронизации: число книг видно до старта.
+-- Используется и для отмеченных книг, и для полок (жест/автосинк).
+function AuthorToday:confirmSyncJob(text, works, mark_last_sync)
+    UIManager:show(ConfirmBox:new{
+        text = text,
+        ok_text = _("Синхронизировать"),
+        cancel_text = _("Отмена"),
+        ok_callback = function()
+            self:runSyncJob(works, mark_last_sync)
+        end,
+    })
+end
+
 -- Книги на полках, разрешённых к синхронизации (настройки полок).
 function AuthorToday:filterWorksByShelves(works)
     local shelves = allowedShelves()
@@ -620,44 +664,51 @@ function AuthorToday:filterWorksByShelves(works)
 end
 
 --[[
-«Синхронизировать полки с сайта»: сначала загружается список библиотеки,
-считаются книги на выбранных полках, показывается подтверждение с числом
-книг — и только после «Синхронизировать» начинается скачивание.
+Общая подготовка синхронизации полок: вход (без веб-сессии) → загрузка
+библиотеки → выбор книг на разрешённых полках → сброс Trapper. При ошибке
+или пустом выборе показывается сообщение (show_empty_message) и возвращается
+{ ok = false }; при успехе — { ok = true, selected, shelves }.
+Вызывать внутри Trapper:wrap.
+]]
+function AuthorToday:prepareShelfSync(show_empty_message)
+    if not self:prepareSync(false) then return { ok = false } end
+    local library = self:fetchLibrary()
+    if not library.ok then
+        Trapper:reset()
+        showError(library.error, 6)
+        return { ok = false }
+    end
+    local selected = self:filterWorksByShelves(library.works)
+    Trapper:reset()
+    if #selected == 0 then
+        if show_empty_message then
+            showInfo(_("В библиотеке нет книг на выбранных полках.\nПроверьте: Настройки → полки «Читаю/Сохранённые/Прочитанные»."), 6)
+        end
+        return { ok = false }
+    end
+    return { ok = true, selected = selected, shelves = allowedShelves() }
+end
+
+--[[
+Синхронизация полок: доступна как действие Dispatcher «Author.Today:
+синхронизировать библиотеку» (жесты, профили) и как основа автосинхронизации
+при старте. Сначала загружается список библиотеки, считаются книги на
+выбранных полках, показывается подтверждение с числом книг — и только после
+«Синхронизировать» начинается скачивание.
 ]]
 function AuthorToday:syncLibrary()
     connectedOrWait(function()
         Trapper:wrap(function()
-            if not self:prepareSync(false) then return end
-            local library = self:fetchLibrary()
-            if not library.ok then
-                Trapper:reset()
-                showError(library.error, 6)
-                return
-            end
-
-            local shelves = allowedShelves()
-            local selected = self:filterWorksByShelves(library.works)
-            Trapper:reset()
-
-            if #selected == 0 then
-                showInfo(_("В библиотеке нет книг на выбранных полках.\nПроверьте: Настройки → полки «Читаю/Сохранённые/Прочитанные»."), 6)
-                return
-            end
+            local prep = self:prepareShelfSync(true)
+            if not prep.ok then return end
 
             local shelf_names = {}
             for _, name in ipairs({ "Reading", "Saved", "Finished" }) do
-                if shelves[name] then shelf_names[#shelf_names + 1] = SHELF_LABELS[name] end
+                if prep.shelves[name] then shelf_names[#shelf_names + 1] = SHELF_LABELS[name] end
             end
 
-            UIManager:show(ConfirmBox:new{
-                text = T(_("Полки (%1): найдено книг — %2.\n\nБудут скачаны новые книги и догружены новые главы у уже скачанных. Ничего не удаляется.\n\nЗапустить синхронизацию?"),
-                    table.concat(shelf_names, ", "), #selected),
-                ok_text = _("Синхронизировать"),
-                cancel_text = _("Отмена"),
-                ok_callback = function()
-                    self:runSyncJob(selected, true)
-                end,
-            })
+            self:confirmSyncJob(T(_("Полки (%1): найдено книг — %2.\n\nБудут скачаны новые книги и догружены новые главы у уже скачанных. Ничего не удаляется.\n\nЗапустить синхронизацию?"),
+                table.concat(shelf_names, ", "), #prep.selected), prep.selected, true)
         end)
     end)
 end
@@ -676,14 +727,8 @@ function AuthorToday:syncMarked()
         showInfo(_("Отмеченных книг нет.\nОтметьте их в «Моя библиотека»: тап по книге → «Отметить для синхронизации», или кнопками «Отметить показанные»."), 8)
         return
     end
-    UIManager:show(ConfirmBox:new{
-        text = T(_("Отмечено книг: %1.\n\nБудут скачаны новые книги и догружены новые главы у уже скачанных.\n\nЗапустить синхронизацию?"), #selected_list),
-        ok_text = _("Синхронизировать"),
-        cancel_text = _("Отмена"),
-        ok_callback = function()
-            self:runSyncJob(selected_list, true)
-        end,
-    })
+    self:confirmSyncJob(T(_("Отмечено книг: %1.\n\nБудут скачаны новые книги и догружены новые главы у уже скачанных.\n\nЗапустить синхронизацию?"), #selected_list),
+        selected_list, true)
 end
 
 -- Скачивает/обновляет одну книгу (из браузера библиотеки).
@@ -716,39 +761,27 @@ function AuthorToday:openLibraryBrowser()
     self:openSubmenu(_("Моя библиотека"), self.buildLibraryItems)
 end
 
--- Пункты-«радиокнопки»: маркер «●» у выбранного значения, выбор устанавливает
--- значение (set_value) и возвращается на предыдущий уровень меню.
-function AuthorToday:radioItems(entries, current, set_value)
+-- Пункты-«радиокнопки»: маркер «●» у выбранного значения. Выбор устанавливает
+-- значение (set_value) и по умолчанию возвращается на предыдущий уровень
+-- меню; с on_pick вместо возврата выполняет его (строки-радио прямо в меню
+-- библиотеки перерисовывают меню без возврата).
+function AuthorToday:radioItems(entries, current, set_value, on_pick)
     local items = {}
     for _, entry in ipairs(entries) do
         items[#items + 1] = {
             text = (current == entry.value and "●  " or "     ") .. entry.label,
             callback = function()
                 set_value(entry.value)
-                self:popMenu()
+                if on_pick then on_pick() else self:popMenu() end
             end,
         }
     end
     return items
 end
 
-function AuthorToday:buildFilterItems()
-    local lib = self:ensureLibraryState()
-    return self:radioItems({
-        { value = "all", label = SHELF_LABELS.all },
-        { value = "Reading", label = SHELF_LABELS.Reading },
-        { value = "Saved", label = SHELF_LABELS.Saved },
-        { value = "Finished", label = SHELF_LABELS.Finished },
-    }, lib.filter, function(value) lib.filter = value end)
-end
-
-function AuthorToday:buildSortItems()
-    local lib = self:ensureLibraryState()
-    local entries = {}
-    for _, key in ipairs(SORT_KEYS) do
-        entries[#entries + 1] = { value = key, label = SORT_LABELS[key] }
-    end
-    return self:radioItems(entries, lib.sort, function(value) lib.sort = value end)
+-- Радио-строки, встроенные в само меню библиотеки: выбор перерисовывает меню.
+function AuthorToday:libraryRadioItems(entries, current, set_value)
+    return self:radioItems(entries, current, set_value, function() self:refreshMenu() end)
 end
 
 -- Список доступных форм произведения по кешу библиотеки (+ данные манифеста).
@@ -777,10 +810,7 @@ function AuthorToday:buildFormFilterItems()
     end
     local items = self:radioItems(entries, lib.filter_form, function(value) lib.filter_form = value end)
     if #forms == 0 then
-        table.insert(items, 2, {
-            text = _("Формы появятся после обновления списка и скачивания книг (поле workForm приходит с деталями книги)."),
-            callback = function() end,
-        })
+        table.insert(items, 2, infoItem(_("Формы появятся после обновления списка и скачивания книг (поле workForm приходит с деталями книги).")))
     end
     return items
 end
@@ -814,10 +844,7 @@ function AuthorToday:buildGenreFilterItems()
     end
     local items = self:radioItems(entries, lib.filter_genre, function(value) lib.filter_genre = value end)
     if #genres == 0 then
-        table.insert(items, 3, {
-            text = _("Жанры появятся после скачивания книг (теги приходят с деталями книги)."),
-            callback = function() end,
-        })
+        table.insert(items, 3, infoItem(_("Жанры появятся после скачивания книг (теги приходят с деталями книги).")))
     end
     if not Storage:read("web_mode") and #lib.works > 0 then
         items[#items + 1] = {
@@ -887,32 +914,49 @@ function AuthorToday:filteredLibraryWorks()
     return shown
 end
 
+--[[
+Меню библиотеки: выбор вида (полка, сортировка, фильтры, поиск, отметки) —
+без списка книг. Список открывается кнопкой «Открыть список» внизу
+(buildLibraryListItems); полка и сортировка выбраны строками-радио прямо
+здесь, фильтры и поиск — подменю.
+]]
 function AuthorToday:buildLibraryItems()
     local lib = self:ensureLibraryState()
-    local selected = selectedWorks()
+    local shown_count = #self:filteredLibraryWorks()
     local items = {}
-
-    local shown = self:filteredLibraryWorks()
 
     local cache = Storage:read("library_cache")
     local cached_at = cache and cache.cached_at or nil
-    local info = T(_("Книг: %1 • показано: %2 • отмечено: %3"),
-        #lib.works, #shown, self:countSelectedWorks())
+    local info = T(_("Книг: %1 • отмечено: %2"), #lib.works, self:countSelectedWorks())
     if cached_at then
         info = info .. T(_(" • список от %1"), os.date("%d.%m.%Y %H:%M", cached_at))
     end
-    items[#items + 1] = { text = info, callback = function() end }
+    items[#items + 1] = infoItem(info)
 
+    -- полка: строки-радио прямо в меню, выбор перерисовывает меню
+    items[#items + 1] = infoItem(_("Полка:"))
+    for _, item in ipairs(self:libraryRadioItems({
+        { value = "all", label = SHELF_LABELS.all },
+        { value = "Reading", label = SHELF_LABELS.Reading },
+        { value = "Saved", label = SHELF_LABELS.Saved },
+        { value = "Finished", label = SHELF_LABELS.Finished },
+    }, lib.filter, function(value) lib.filter = value end)) do
+        items[#items + 1] = item
+    end
+
+    -- сортировка: те же строки-радио
+    items[#items + 1] = infoItem(_("Сортировка:"))
+    for _, item in ipairs(self:libraryRadioItems(sortEntries(), lib.sort,
+        function(value) lib.sort = value end)) do
+        items[#items + 1] = item
+    end
+
+    -- поиск и фильтры: строка показывает текущее значение
     items[#items + 1] = {
-        text = T(_("Фильтр: %1"), SHELF_LABELS[lib.filter]),
+        text = lib.query and T(_("Поиск: «%1» (нажмите, чтобы изменить)"), lib.query)
+            or _("Поиск по названию / автору / циклу"),
         callback = function()
-            self:openSubmenu(_("Фильтр по полке"), self.buildFilterItems)
-        end,
-    }
-    items[#items + 1] = {
-        text = T(_("Сортировка: %1"), SORT_LABELS[lib.sort] or lib.sort),
-        callback = function()
-            self:openSubmenu(_("Сортировка"), self.buildSortItems)
+            self:editLibrarySearch()
         end,
     }
     items[#items + 1] = {
@@ -936,13 +980,6 @@ function AuthorToday:buildLibraryItems()
             self:openSubmenu(_("Фильтр по завершённости"), self.buildStatusFilterItems)
         end,
     }
-    items[#items + 1] = {
-        text = lib.query and T(_("Поиск: «%1» (нажмите, чтобы изменить)"), lib.query)
-            or _("Поиск по названию / автору / циклу"),
-        callback = function()
-            self:editLibrarySearch()
-        end,
-    }
     if lib.query or lib.filter_form or lib.filter_genre or lib.filter_status or lib.filter ~= "all" then
         items[#items + 1] = {
             text = _("Сбросить поиск и фильтры"),
@@ -956,6 +993,8 @@ function AuthorToday:buildLibraryItems()
             end,
         }
     end
+
+    -- действия над списком
     items[#items + 1] = {
         text = _("Обновить список с сервера"),
         callback = function()
@@ -963,10 +1002,12 @@ function AuthorToday:buildLibraryItems()
         end,
     }
     items[#items + 1] = {
-        text = T(_("Отметить показанные (%1)"), #shown),
+        text = T(_("Отметить показанные (%1)"), shown_count),
         callback = function()
             local sel = selectedWorks()
-            for _, work in ipairs(shown) do sel[tostring(work.id)] = true end
+            for _, work in ipairs(self:filteredLibraryWorks()) do
+                sel[tostring(work.id)] = true
+            end
             Storage:write("selected_works", sel)
             self:refreshMenu()
         end,
@@ -979,36 +1020,84 @@ function AuthorToday:buildLibraryItems()
         end,
     }
 
+    -- внизу — переход к чистому списку книг
+    items[#items + 1] = {
+        text = T(_("Открыть список (%1)"), shown_count),
+        callback = function()
+            self:openLibraryList()
+        end,
+    }
+    return items
+end
+
+-- Описание текущего вида библиотеки (информационная строка списка книг).
+function AuthorToday:libraryViewLabel()
+    local lib = self:ensureLibraryState()
+    local label = SHELF_LABELS[lib.filter]
+    if lib.filter_form then
+        label = label .. T(_(" • форма: %1"), tostring(workFormLabel(lib.filter_form) or lib.filter_form))
+    end
+    if lib.filter_genre == "" then
+        label = label .. _(" • без жанра")
+    elseif lib.filter_genre then
+        label = label .. T(_(" • жанр: %1"), lib.filter_genre)
+    end
+    if lib.filter_status then
+        label = label .. " • " .. STATUS_LABELS[lib.filter_status]
+    end
+    if lib.query then
+        label = label .. T(_(" • поиск: «%1»"), lib.query)
+    end
+    return label .. " • " .. (SORT_LABELS[lib.sort] or lib.sort)
+end
+
+-- Открыть чистый список книг (из меню библиотеки).
+function AuthorToday:openLibraryList()
+    self:openSubmenu(_("Список книг"), self.buildLibraryListItems)
+end
+
+-- Строка одной книги в списке: отметка, «скачана», полка, онгоинг, дата.
+function AuthorToday:buildLibraryBookRow(view, selected)
+    local work_id = tostring(view.id)
+    local downloaded = Storage:getWork(work_id)
+    local title = authorTitleLabel(view.authorFIO, view.title, work_id)
+    local suffix = ""
+    if downloaded then suffix = suffix .. " • скачана" end
+    local shelf = shelfShortLabel(view.inLibraryState)
+    if shelf then suffix = suffix .. " • " .. shelf end
+    if view.isFinished == false then suffix = suffix .. " • онгоинг" end
+    local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
+    if updated then suffix = suffix .. " • обн. " .. updated end
+    return {
+        text = (selected[work_id] and "[v] " or "[   ] ") .. title .. suffix,
+        callback = function()
+            self:openSubmenu(title, function()
+                return self:buildLibraryWorkItems(view)
+            end)
+        end,
+    }
+end
+
+--[[
+Чистый список книг (по требованию пользователя — без меню управления):
+информационная строка и книги текущего вида. Управление видом — в меню
+библиотеки уровнем выше («← Назад»).
+]]
+function AuthorToday:buildLibraryListItems()
+    local lib = self:ensureLibraryState()
+    local shown = self:filteredLibraryWorks()
+    local selected = selectedWorks()
+    local items = {
+        infoItem(T(_("Показано: %1 • %2"), #shown, self:libraryViewLabel())),
+    }
     if #shown == 0 then
-        items[#items + 1] = {
-            text = lib.works and #lib.works > 0
-                and _("Ничего не найдено по текущим фильтрам и поиску.")
-                or _("Список пуст. Нажмите «Обновить список с сервера» (нужна сеть)."),
-            callback = function() end,
-        }
+        items[#items + 1] = infoItem(lib.works and #lib.works > 0
+            and _("Ничего не найдено по текущим фильтрам и поиску.")
+            or _("Список пуст. В меню библиотеки нажмите «Обновить список с сервера» (нужна сеть)."))
         return items
     end
-
     for _, view in ipairs(shown) do
-        local work_id = tostring(view.id)
-        local is_selected = selected[work_id] and true or false
-        local downloaded = Storage:getWork(work_id)
-        local title = authorTitleLabel(view.authorFIO, view.title, work_id)
-        local suffix = ""
-        if downloaded then suffix = suffix .. " • скачана" end
-        local shelf = shelfShortLabel(view.inLibraryState)
-        if shelf then suffix = suffix .. " • " .. shelf end
-        if view.isFinished == false then suffix = suffix .. " • онгоинг" end
-        local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
-        if updated then suffix = suffix .. " • обн. " .. updated end
-        items[#items + 1] = {
-            text = (is_selected and "[v] " or "[   ] ") .. title .. suffix,
-            callback = function()
-                self:openSubmenu(title, function()
-                    return self:buildLibraryWorkItems(view)
-                end)
-            end,
-        }
+        items[#items + 1] = self:buildLibraryBookRow(view, selected)
     end
     return items
 end
@@ -1038,11 +1127,8 @@ function AuthorToday:buildLibraryWorkItems(lib_work)
     if added then info_lines[#info_lines + 1] = T(_("В библиотеке с %1"), added) end
     local last_read = formatIsoDate(view.lastReadTime)
     if last_read then info_lines[#info_lines + 1] = T(_("Последнее чтение: %1"), last_read) end
-    items[#items + 1] = {
-        text = #info_lines > 0 and table.concat(info_lines, "\n")
-            or _("Подробные данные появятся после обновления списка с сервера."),
-        callback = function() end,
-    }
+    items[#items + 1] = infoItem(#info_lines > 0 and table.concat(info_lines, "\n")
+        or _("Подробные данные появятся после обновления списка с сервера."))
 
     items[#items + 1] = {
         text = downloaded and _("Синхронизировать (обновить книгу)") or _("Скачать книгу"),
@@ -1067,10 +1153,7 @@ function AuthorToday:buildLibraryWorkItems(lib_work)
             items[#items + 1] = action
         end
     else
-        items[#items + 1] = {
-            text = _("Настройки книги доступны после скачивания"),
-            callback = function() end,
-        }
+        items[#items + 1] = infoItem(_("Настройки книги доступны после скачивания"))
     end
     return items
 end
@@ -1103,10 +1186,7 @@ function AuthorToday:buildDownloadedItems()
     local works = Storage:listWorks()
     local items = {}
     if #works == 0 then
-        items[#items + 1] = {
-            text = _("Скачанных книг пока нет — используйте «Моя библиотека» или «Скачать книгу по URL/ID»"),
-            callback = function() end,
-        }
+        items[#items + 1] = infoItem(_("Скачанных книг пока нет — используйте «Моя библиотека» или «Скачать книгу по URL/ID»"))
         return items
     end
     for _, work in ipairs(works) do
@@ -1383,13 +1463,15 @@ function AuthorToday:buildSettingsItems()
             end,
         },
     }
-    -- тумблеры трёх полок: одинаковая логика, разные подписи (SHELF_LABELS)
-    for _, state in ipairs({ "Reading", "Saved", "Finished" }) do
+    -- тумблеры трёх полок: одинаковая логика, разные подписи (SHELF_LABELS).
+    -- ВАЖНО: фиктивная переменная цикла «for _, …» затеняет gettext-«_» в теле
+    -- (вызов _() падает: number is not callable), поэтому одна переменная цикла.
+    for shelf_state in ipairs({ "Reading", "Saved", "Finished" }) do
         items[#items + 1] = {
-            text = T(_("Полка %1: %2"), SHELF_LABELS[state],
-                shelves[state] and _("синхронизировать") or _("пропускать")),
+            text = T(_("Полка %1: %2"), SHELF_LABELS[shelf_state],
+                shelves[shelf_state] and _("синхронизировать") or _("пропускать")),
             callback = function()
-                shelves[state] = not shelves[state]
+                shelves[shelf_state] = not shelves[shelf_state]
                 Storage:write("shelves", shelves)
                 self:refreshMenu()
             end,
@@ -1657,20 +1739,10 @@ end
 function AuthorToday:tryAutoSync()
     if not Storage:read("autosync") then return end
     networkJob(function()
-        local auth_ok = self:prepareSync(false)
-        if not auth_ok then return end
-        local library = self:fetchLibrary()
-        if not library.ok then
-            Trapper:reset()
-            return
-        end
-        local selected = self:filterWorksByShelves(library.works)
-        if #selected == 0 then
-            Trapper:reset()
-            return
-        end
+        local prep = self:prepareShelfSync(false)
+        if not prep.ok then return end
         if not self:prepareSync(true) then return end
-        local stats, failed = self:syncWorksList(selected)
+        local stats, failed = self:syncWorksList(prep.selected)
         Storage:write("library_last_sync", os.time())
         Trapper:reset()
         if stats.fresh + stats.updated > 0 then
