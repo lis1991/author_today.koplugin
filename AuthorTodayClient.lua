@@ -31,6 +31,7 @@ local ltn12 = require("ltn12")
 
 local ATUtils = require("ATUtils")
 local ATWebParse = require("ATWebParse")
+local ATImageConv = require("ATImageConv")
 local Storage = require("AuthorTodayStorage")
 
 local AuthorTodayClient = {
@@ -687,17 +688,34 @@ end
 
 --[[
 Скачивает бинарный файл (обложку или картинку главы).
-Возвращает { ok, data = "сырые байты", mime }.
+
+Порт метода AuthorTodayExtractor (Ox90, MIT): URL предварительно
+адаптируется против webp (format=jpeg / вырезание format=webp), затем
+скачанные байты сверяются по магическим байтам и webp конвертируется в PNG.
+Возвращает { ok, data = "сырые байты", mime, converted? }.
 ]]
 function AuthorTodayClient:downloadImage(url)
+    url = ATImageConv.adaptImageUrl(url)
     local sink, sink_table = ltn12.sink.table({})
-    local result = self:performRequest({ url = url, sink = sink, binary = true })
+    local result = self:performRequest({
+        url = url,
+        headers = { ["Accept"] = ATImageConv.IMAGE_ACCEPT },
+        sink = sink,
+        binary = true,
+    })
     if not result.ok then
         return { ok = false, error = "Не удалось скачать изображение (HTTP " .. tostring(result.status) .. ")" }
     end
     local data = table.concat(sink_table or {})
     if #data == 0 then return { ok = false, error = "Изображение пустое" } end
-    return { ok = true, data = data, mime = self:mimeFromHeaders(result.headers, url) }
+    local prepared = ATImageConv.ensureEmbeddable(data,
+        self:mimeFromHeaders(result.headers, url), Storage:getCacheDir())
+    return {
+        ok = true,
+        data = prepared.data,
+        mime = prepared.mime,
+        converted = prepared.converted,
+    }
 end
 
 return AuthorTodayClient
