@@ -740,7 +740,7 @@ for _, build in ipairs(menu_builds) do
     check("меню строится: " .. build[1], ok and type(built) == "table", tostring(built))
 end
 
--- Регрессия «Меню \"синхронизировать полки с сайта\" убрать».
+-- Регрессия «Меню "синхронизировать полки с сайта" убрать».
 local root_items = plugin:buildMainMenuItems()
 local root_text = {}
 for _, item in ipairs(root_items) do root_text[#root_text + 1] = tostring(item.text) end
