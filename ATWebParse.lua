@@ -123,8 +123,13 @@ function ATWebParse.parseLibraryPage(html)
     local result = { user_id = nil, active_tab = nil, works = {}, next_page = nil }
     if type(html) ~= "string" or html == "" then return result end
 
-    result.user_id = html:match('"userId"%s*:%s*(%d+)')
-    result.active_tab = html:match('"activeTab"%s*:%s*"([%w_]+)"')
+    -- userId/activeTab — общим разбором JS-полей ATUtils.extractJSField
+    -- (та же логика, что и у parseReaderIndex: граница слова, обе кавычки,
+    -- числа и строки), чтобы не держать отдельные regex-копии здесь.
+    -- userId приходит числом из JSON — возвращаем строкой, как раньше.
+    local user_id = ATUtils.extractJSField(html, "userId")
+    result.user_id = user_id ~= nil and tostring(user_id) or nil
+    result.active_tab = ATUtils.extractJSField(html, "activeTab")
 
     -- карточки двух видов: workcard (полка «Читаю») и bookcard (остальные).
     -- Граница карточки — div, у класса которого нет продолжения через дефис:

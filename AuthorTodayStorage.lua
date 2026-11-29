@@ -30,7 +30,6 @@ local lfs_ok, lfs = pcall(require, "libs/libkoreader-lfs")
 
 local ATUtils = require("ATUtils")
 local logger = ATUtils.logger
-local ATJson = ATUtils.json
 
 local AuthorTodayStorage = {
     SETTINGS_FILE = "author_today.lua",
@@ -283,7 +282,7 @@ end
 function AuthorTodayStorage:loadWorkMeta(work_id)
     local raw = self:readFile(self:getWorkCacheDir(work_id) .. "/meta.json")
     if not raw then return {} end
-    local ok, decoded = pcall(ATJson.decode, raw)
+    local ok, decoded = pcall(ATUtils.json.decode, raw)
     if not ok or type(decoded) ~= "table" or type(decoded.chapters) ~= "table" then
         return {}
     end
@@ -294,7 +293,7 @@ function AuthorTodayStorage:saveWorkMeta(work_id, chapters_meta)
     local dir = self:getWorkCacheDir(work_id)
     self:ensureDir(dir)
     local payload = { version = 1, work_id = tostring(work_id), saved_at = os.time(), chapters = chapters_meta or {} }
-    self:writeFile(dir .. "/meta.json", ATJson.encode(payload))
+    self:writeFile(dir .. "/meta.json", ATUtils.json.encode(payload))
 end
 
 -- Удаляет кеш книги (HTML глав, обложку, meta.json).

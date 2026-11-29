@@ -14,6 +14,8 @@ ATUtils.lua — чистая логика плагина author_today.koplugin (
                                 by Ox90, MIT)
   - parseReaderIndex          — разбор app.init("readerIndex", {...}) страницы
                                 /reader/{id}
+  - extractJSField            — значение ключа в JS-объекте страницы
+                                (используется и ATWebParse для userId/activeTab)
   - diffChapters              — список глав для скачивания (новые/изменённые,
                                 сверка по дате изменения и meta.json)
   - crc32                     — zlib-crc32 для meta.json кеша глав
@@ -424,11 +426,15 @@ local function readQuoted(s, start_pos, quote)
 end
 
 -- Ищет значение ключа в JS-объекте (userId: 42737, workTitle: "…", workForm: "Novel").
--- Учитывает границу слова и обе формы кавычек; возвращает строку, число, true/false или nil.
-local function extractJSField(source, field)
+-- Ключ может быть «голым» (JS: userId: 42737) или в кавычках (JSON:
+-- "userId":42737) — страницы сайта используют обе формы. Учитывает границу
+-- слова и обе формы кавычек; возвращает строку, число, true/false или nil.
+-- Публичная: единственный разбор JS-полей страниц сайта (используется и ATWebParse).
+function ATUtils.extractJSField(source, field)
+    local pattern = '["\']?' .. field .. '["\']?%s*:%s*'
     local search_from = 1
     while true do
-        local s, e = source:find(field .. "%s*:%s*", search_from)
+        local s, e = source:find(pattern, search_from)
         if not s then return nil end
         local before = s > 1 and source:sub(s - 1, s - 1) or ""
         if not before:match("[%w_]") then
@@ -450,6 +456,9 @@ local function extractJSField(source, field)
         search_from = e + 1
     end
 end
+
+-- локальный алиас для parseReaderIndex (ниже): короткое имя без таблицы
+local extractJSField = ATUtils.extractJSField
 
 -- Декодирует JS/JSON строку без внешних кавычек (\uXXXX, \n, \" и т.п.).
 function ATUtils.decodeJSString(s)
