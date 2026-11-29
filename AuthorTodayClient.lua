@@ -199,6 +199,18 @@ function AuthorTodayClient:performRequest(opts, attempt)
         end
     end
 
+    -- 401 от мобильного API: токен истёк. Cookie-режим — выдача нового
+    -- токена по веб-сессии (/account/bearer-token), токен-режим — refresh.
+    -- Повторяем запрос один раз, только если токен реально поменялся.
+    if status == 401 and opts.url and opts.url:find(self.API, 1, true)
+        and not opts.auth_retried and attempt <= self.REQUEST_RETRIES then
+        local prepared = self:ensureApiToken()
+        if prepared.ok and prepared.changed then
+            opts.auth_retried = true
+            return self:performRequest(opts, attempt + 1)
+        end
+    end
+
     if response == 1 then
         return { ok = status >= 200 and status < 300, status = status, headers = response_headers }
     end
@@ -319,10 +331,14 @@ local function extractAccessToken(raw)
     if value == "" then return nil end
 
     -- 1) JSON целиком: {"access_token":"…","refresh_token":"…","expires_in":…}
+    --    или страница /account/bearer-token: {"userId":…,"token":"…","expires":…}
     local ok, decoded = pcall(ATUtils.json.decode, value)
     if ok and type(decoded) == "table" then
         if type(decoded.access_token) == "string" and decoded.access_token ~= "" then
             return decoded.access_token
+        end
+        if type(decoded.token) == "string" and decoded.token ~= "" then
+            return decoded.token
         end
     end
 
@@ -342,8 +358,15 @@ local function extractAccessToken(raw)
 end
 
 function AuthorTodayClient:loginWithToken(token)
-    local extracted = extractAccessToken(token)
+    local raw = token
+    local extracted = extractAccessToken(raw)
     if extracted then token = extracted end
+    -- срок действия — из JSON-обёртки (страница /account/bearer-token:
+    -- {"userId":…,"token":"…","expires":"…"} или OAuth-ответ с .expires):
+    -- по нему плагин заранее обновляет токен (см. ensureApiToken)
+    local ok, decoded = pcall(ATUtils.json.decode, ATUtils.trim(tostring(raw)))
+    local expires = ok and type(decoded) == "table" and decoded.expires or nil
+    Storage:write("api_token_expires", type(expires) == "string" and expires ~= "" and expires or nil)
     Storage:write("api_token", token)
     local user_result = self:getCurrentUser()
     if not user_result.ok then
@@ -367,9 +390,79 @@ function AuthorTodayClient:refreshToken()
     local decoded = ATUtils.json.decode(response_body)
     if decoded and decoded.token then
         Storage:write("api_token", decoded.token)
+        if decoded.expires then
+            Storage:write("api_token_expires", decoded.expires)
+        end
         return { ok = true, token = decoded.token }
     end
     return { ok = false, error = "Сервер не вернул новый токен" }
+end
+
+--[[
+Истёк ли сохранённый Bearer-токен (поле expires со страницы bearer-token /
+refresh-token). Без известного срока считаем токен живым — протухший
+обновит ветка 401.
+]]
+function AuthorTodayClient:apiTokenExpired()
+    local expires = Storage:read("api_token_expires")
+    if not expires or expires == "" then return false end
+    local t = ATUtils.parseIsoDate(expires)
+    if not t then return false end
+    return os.time() >= t
+end
+
+--[[
+Bearer-токен по веб-сессии (куки): GET author.today/account/bearer-token
+возвращает готовый AccessToken { userId, token, issued, expires } — каждый
+запрос выдаёт свежий токен сроком на 24 часа. Благодаря этому cookie-вход
+получает полный доступ к мобильному API: даты чтения/обновления, циклы,
+жанры и формы библиотеки, готовая FB2 с сервера.
+]]
+function AuthorTodayClient:fetchBearerTokenByCookies()
+    local result, body = self:_fetchBody({
+        url = self.WEB .. "/account/bearer-token",
+        headers = { ["Accept"] = "application/json" },
+    })
+    if not result.ok then
+        return { ok = false,
+            error = "Не удалось открыть страницу bearer-токена: "
+                .. (result.error or ("HTTP " .. tostring(result.status)))
+                .. " (проверьте куки)" }
+    end
+    local decoded = ATUtils.json.decode(body)
+    if not (type(decoded) == "table" and type(decoded.token) == "string"
+        and decoded.token ~= "") then
+        return { ok = false, error = "Страница bearer-токена не вернула токен — веб-сессия истекла, импортируйте куки заново" }
+    end
+    Storage:write("api_token", decoded.token)
+    Storage:write("api_token_expires", decoded.expires)
+    if decoded.userId then Storage:write("user_id", decoded.userId) end
+    return { ok = true, token = decoded.token, expires = decoded.expires }
+end
+
+--[[
+Рабочий Bearer-токен перед запросом к API: в cookie-режиме — выдача токена
+по кукам (если его нет или срок истёк), в токен-режиме — refresh по
+истечении срока. changed = true — токен поменялся, запрос стоит повторить.
+]]
+function AuthorTodayClient:ensureApiToken()
+    if Storage:read("web_mode") then
+        if (Storage:read("api_token") or "") ~= "" and not self:apiTokenExpired() then
+            return { ok = true, changed = false }
+        end
+        local result = self:fetchBearerTokenByCookies()
+        if result.ok then return { ok = true, changed = true } end
+        return result
+    end
+    if (Storage:read("api_token") or "") == "" then
+        return { ok = false, error = "Не выполнен вход — нет Bearer-токена" }
+    end
+    if self:apiTokenExpired() then
+        local refreshed = self:refreshToken()
+        if refreshed.ok then return { ok = true, changed = true } end
+        return refreshed
+    end
+    return { ok = true, changed = false }
 end
 
 function AuthorTodayClient:getCurrentUser()
@@ -590,22 +683,31 @@ end
 -- Библиотека и метаданные книги (мобильный API)
 -- ------------------------------------------------------------------
 
-function AuthorTodayClient:getUserLibrary()
-    local works = {}
-    for page = 1, self.LIBRARY_MAX_PAGES do
-        local result = self:getJSON(string.format(
-            "%s/v1/account/user-library?page=%d&pageSize=%d",
-            self.API, page, self.LIBRARY_PAGE_SIZE), self:apiHeaders())
-        if not result.ok then
-            return { ok = false, error = result.error or "Не удалось получить библиотеку" }
-        end
-        local data = result.data or {}
-        local entries = data.worksInLibrary or {}
-        for _, work in ipairs(entries) do works[#works + 1] = work end
-        local total = tonumber(data.totalCount) or #works
-        if #works >= total or #entries == 0 then break end
+--[[
+Библиотека через инкрементальный diff (/v1/account/user-library-diff):
+первый вызов (без library_api_sync) возвращает все книги, дальше — только
+изменения с прошлого раза. В отличие от /user-library не обрезается на 500
+записях и несёт все поля WorkMetaInfo — даты чтения/обновления/добавления,
+цикл, жанры, форму, завершённость (это источник данных для сортировок и
+фильтров библиотеки).
+]]
+function AuthorTodayClient:getLibraryDiff(last_sync_iso)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then
+        return { ok = false, error = prepared.error or "Нет рабочего Bearer-токена" }
     end
-    return { ok = true, works = works }
+    local result = self:getJSON(string.format(
+        "%s/v1/account/user-library-diff?lastSyncTime=%s",
+        self.API, last_sync_iso or "2000-01-01T00:00:00Z"), self:apiHeaders())
+    if not result.ok then
+        return { ok = false, error = result.error or "Не удалось получить библиотеку" }
+    end
+    local data = result.data or {}
+    return {
+        ok = true,
+        works = data.updatedWorksInLibrary or {},
+        deleted_ids = data.deletedWorkIds or {},
+    }
 end
 
 --[[

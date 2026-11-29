@@ -667,18 +667,21 @@ function ATUtils.sortWorks(works, sort_key, sort_dir)
     local dates_desc = sort_dir ~= "asc"   -- даты: по умолчанию убывание
     local texts_desc = sort_dir == "desc"  -- тексты: убывание только явно
 
-    -- дата-сортировка; без даты — в конец при любом направлении
+    -- дата-сортировка; без даты — в конец при любом направлении.
+    -- Даты сравниваются числами (parseIsoDate): строковое сравнение ошибается
+    -- на дробных секундах разной длины («.01Z» vs «.523Z»).
     local function cmp_dates(a, b, keys)
         local va, vb = nil, nil
         for _, key in ipairs(keys) do
             va = va or a[key]
             vb = vb or b[key]
         end
-        if va and vb and va ~= vb then
-            if dates_desc then return va > vb else return va < vb end
+        local na, nb = ATUtils.parseIsoDate(va), ATUtils.parseIsoDate(vb)
+        if na and nb and na ~= nb then
+            if dates_desc then return na > nb else return na < nb end
         end
-        if va and not vb then return true end   -- у b нет даты: b в конец
-        if not va and vb then return false end
+        if na and not nb then return true end   -- у b нет даты: b в конец
+        if not na and nb then return false end
         return nil                              -- равенство/оба nil: исходный порядок
     end
 
@@ -767,6 +770,61 @@ function ATUtils.lower(str)
         end
     end
     return ATUtils.utf8_encode(points)
+end
+
+--[[
+Разбирает ISO-дату сервера («2026-11-28T19:08:35.01Z» — дробная часть
+бывает разной длины) в число секунд. Часовой пояс у всех дат сервера один
+(UTC), поэтому для сортировки достаточно согласованного сравнения чисел:
+строковое сравнение ошибается на дробях разной длины внутри одной секунды.
+Возвращает nil для пустых/нечитаемых значений.
+]]
+function ATUtils.parseIsoDate(value)
+    if type(value) ~= "string" then return nil end
+    local y, m, d, H, M, S = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)")
+    if not y then
+        -- дата без времени («2024-01-01») — полночь
+        y, m, d = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)")
+        H, M, S = "00", "00", "00"
+    end
+    if not y then return nil end
+    return os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d),
+        hour = tonumber(H), min = tonumber(M), sec = tonumber(S), isdst = false })
+end
+
+--[[
+Слияние библиотеки с инкрементальным ответом /user-library-diff:
+  cache_works   — прежний список книг (library_cache.works);
+  updated_works — updatedWorksInLibrary: обновлённые и новые книги;
+  deleted_ids   — deletedWorkIds: id книг, убранных из библиотеки.
+Возвращает новый список (обновлённые — на своих местах, новые — в конец)
+и число новых книг.
+]]
+function ATUtils.mergeLibraryDiff(cache_works, updated_works, deleted_ids)
+    local deleted = {}
+    for _, id in ipairs(deleted_ids or {}) do deleted[tostring(id)] = true end
+    local kept = {}
+    for _, work in ipairs(cache_works or {}) do
+        if type(work) == "table" and work.id ~= nil and not deleted[tostring(work.id)] then
+            kept[#kept + 1] = work
+        end
+    end
+    local by_id = {}
+    for index, work in ipairs(kept) do by_id[tostring(work.id)] = index end
+    local fresh = 0
+    for _, work in ipairs(updated_works or {}) do
+        if type(work) == "table" and work.id ~= nil then
+            local key = tostring(work.id)
+            if by_id[key] then
+                kept[by_id[key]] = work
+            else
+                by_id[key] = #kept + 1
+                kept[#kept + 1] = work
+                fresh = fresh + 1
+            end
+        end
+    end
+    return kept, fresh
 end
 
 function ATUtils.trim(s)

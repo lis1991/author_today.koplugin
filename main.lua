@@ -4,13 +4,20 @@ main.lua — точка входа KOReader-плагина author_today.koplugin
 Возможности (по образцу AO3Downloader.koplugin):
   - меню «Author.Today» в главном меню KOReader;
   - «Моя библиотека» в два шага: сначала меню вида (без списка книг) —
-    полка, сортировка (по последним прочитанным, дате обновления автором,
-    дате добавления, названию, автору, циклу — с направлением по
-    возрастанию/убыванию), фильтр по завершённости, фильтры по форме
-    и жанру (жанры — каталог /v1/work/genres; обе — только при входе
-    по паролю/токену), единый поиск по названию/автору/циклу, отметки
-    книг для синхронизации; внизу кнопка «Открыть список» — и уже там
-    чистый список книг без меню; тап по книге — сводка и действия;
+    полка (все/«Читаю»/«Отложено»/«Прочитанные»/«Отмеченные»), сортировка
+    (по последним прочитанным, дате обновления автором, дате добавления,
+    названию, автору, циклу — с направлением по возрастанию/убыванию),
+    фильтр по завершённости, фильтры по форме и жанру (жанры — каталог
+    /v1/work/genres; обе — только при входе по паролю/токену), единый поиск
+    по названию/автору/циклу, отметки книг для синхронизации; внизу кнопка
+    «Открыть список» — и уже там чистый список книг без меню; тап по книге —
+    сводка и действия;
+  - библиотека через мобильный API: /v1/account/user-library-diff —
+    полный список (без обрезки /user-library на 500 записях) с датами
+    чтения/обновления/добавления, циклом, жанрами и формой; при входе
+    по кукам Bearer-токен выдаётся по веб-сессии одним запросом
+    (author.today/account/bearer-token), протухший токен обновляется
+    автоматически (refresh-token / повторная выдача по кукам);
   - синхронизация: отмеченных книг — всегда с подтверждением и показом
     количества книг, «молча» ничего не скачивается (полки используются
     автосинком при старте и жестом «Author.Today: синхронизировать
@@ -106,17 +113,22 @@ local function parseWorkId(value)
 end
 
 -- Подписи полок Author.Today (inLibraryState / вкладки библиотеки сайта).
+-- «Saved» на сайте называется «Сохранённые», в плагине — «Отложено» (как её
+-- называет пользователь); «Отмеченные» — локальная полка из отметок
+-- «синхронизировать отмеченные» (selected_works), на сервере её нет.
 local SHELF_LABELS = {
     all = _("Все книги"),
     Reading = _("«Читаю»"),
-    Saved = _("«Сохранённые»"),
+    Saved = _("«Отложено»"),
     Finished = _("«Прочитанные»"),
+    Marked = _("«Отмеченные»"),
 }
 
 local function shelfShortLabel(state)
     if state == "Reading" then return _("читаю")
-    elseif state == "Saved" then return _("сохранённое")
-    elseif state == "Finished" then return _("прочитано") end
+    elseif state == "Saved" then return _("отложено")
+    elseif state == "Finished" then return _("прочитано")
+    elseif state == "Marked" then return _("отмечено") end
     return nil
 end
 
@@ -233,9 +245,14 @@ local function enrichWork(work)
     return view
 end
 
--- Полки, разрешённые для синхронизации (настройки пользователя)
+-- Полки, разрешённые для синхронизации (настройки пользователя).
+-- У установок, сделанных до появления полки «Отмеченные», её флага в
+-- настройках нет — считаем включённой (пользователь отмечает книги явно,
+-- поэтому синхронизировать их по умолчанию безопасно и удобно).
 local function allowedShelves()
-    return Storage:read("shelves") or {}
+    local shelves = Storage:read("shelves") or {}
+    if shelves.Marked == nil then shelves.Marked = true end
+    return shelves
 end
 
 -- Отметки «синхронизировать отмеченные»: { [workId] = true } (значение по
@@ -609,19 +626,42 @@ function AuthorToday:prepareSync(need_session)
     return true
 end
 
--- Загружает библиотеку аккаунта (cookie-режим — со страниц сайта) и кладёт
--- её в кеш настроек: браузер библиотеки открывается мгновенно и офлайн.
--- Вызывать внутри Trapper:wrap. Возвращает { ok, works?, error? }.
+--[[
+Загружает библиотеку аккаунта и кладёт её в кеш настроек: браузер библиотеки
+открывается мгновенно и офлайн. Вызывать внутри Trapper:wrap.
+
+Основной путь — мобильный API /v1/account/user-library-diff: полный список
+при первом обновлении, дальше только изменения (все 1149+ книг без обрезки
+/user-library на 500 записях, с датами чтения/обновления/добавления, циклом,
+жанрами и формой — данные для сортировок и фильтров). Токен для API есть при
+входе по паролю/токену; в cookie-режиме он выдаётся по кукам одним запросом
+(author.today/account/bearer-token). Если и там не вышло (сессия истекла) —
+fallback на страницы сайта, но в них нет дат и циклов, о чём сообщаем.
+Возвращает { ok, works?, error? }.
+]]
 function AuthorToday:fetchLibrary()
     Trapper:info(_("Author.Today: загрузка библиотеки…"))
-    local library = Storage:read("web_mode") and Client:getUserLibraryFromWeb()
-        or Client:getUserLibrary()
-    if not library.ok then
-        return { ok = false, error = library.error }
+    local diff = Client:getLibraryDiff(Storage:read("library_api_sync"))
+    local works
+    if diff.ok then
+        local cache = Storage:read("library_cache") or { works = {} }
+        works = ATUtils.mergeLibraryDiff(cache.works, diff.works, diff.deleted_ids)
+        -- отметка времени для следующего инкрементального запроса (UTC ISO)
+        Storage:write("library_api_sync", os.date("!%Y-%m-%dT%H:%M:%SZ", os.time()))
+        Trapper:info(T(_("Author.Today: библиотека через API (%1 книг)"), #works))
+    elseif Storage:read("web_mode") then
+        local web = Client:getUserLibraryFromWeb()
+        if not web.ok then
+            return { ok = false, error = diff.error or web.error }
+        end
+        works = web.works
+        Trapper:info(_("Author.Today: библиотека со страниц сайта — без дат и циклов; проверьте куки, чтобы включить API"))
+    else
+        return { ok = false, error = diff.error }
     end
-    Storage:write("library_cache", { works = library.works, cached_at = os.time() })
-    if self._lib then self._lib.works = library.works end
-    return { ok = true, works = library.works }
+    Storage:write("library_cache", { works = works, cached_at = os.time() })
+    if self._lib then self._lib.works = works end
+    return { ok = true, works = works }
 end
 
 -- Синхронизирует список книг (таблицы с полями id, title, …).
@@ -702,9 +742,14 @@ end
 -- Книги на полках, разрешённых к синхронизации (настройки полок).
 function AuthorToday:filterWorksByShelves(works)
     local shelves = allowedShelves()
+    local marks = selectedWorks()
     local selected = {}
     for _, work in ipairs(works) do
-        if shelves[work.inLibraryState or "None"] then
+        -- «Отмеченные» — локальная полка: книга попадает в синхронизацию,
+        -- если стоит на одной из включённых полок сайта ИЛИ отмечена
+        -- «синхронизировать отмеченные» (полка «Отмеченные» включена по
+        -- умолчанию)
+        if shelves[work.inLibraryState or "None"] or (shelves.Marked and marks[tostring(work.id)]) then
             selected[#selected + 1] = work
         end
     end
@@ -730,7 +775,7 @@ function AuthorToday:prepareShelfSync(show_empty_message)
     Trapper:reset()
     if #selected == 0 then
         if show_empty_message then
-            showInfo(_("В библиотеке нет книг на выбранных полках.\nПроверьте: Настройки → полки «Читаю/Сохранённые/Прочитанные»."), 6)
+            showInfo(_("В библиотеке нет книг на выбранных полках.\nПроверьте: Настройки → полки «Читаю/Отложено/Прочитанные/Отмеченные»."), 6)
         end
         return { ok = false }
     end
@@ -793,7 +838,7 @@ function AuthorToday:ensureLibraryState()
         local cache = Storage:read("library_cache")
         self._lib = {
             works = (cache and type(cache.works) == "table") and cache.works or {},
-            filter = "all",         -- полка: all | Reading | Saved | Finished
+            filter = "all",         -- полка: all | Reading | Saved | Finished | Marked
             sort = "last_read",     -- см. SORT_KEYS
             sort_dir = nil,         -- направление: "asc" | "desc" (nil — по умолчанию)
             filter_form = nil,      -- workForm (nil = любая; только API-режим)
@@ -852,6 +897,7 @@ function AuthorToday:buildShelfItems()
         { value = "Reading", label = SHELF_LABELS.Reading },
         { value = "Saved", label = SHELF_LABELS.Saved },
         { value = "Finished", label = SHELF_LABELS.Finished },
+        { value = "Marked", label = SHELF_LABELS.Marked },
     }, lib.filter, function(value) lib.filter = value end)
 end
 
@@ -998,9 +1044,13 @@ end
 -- отсортированный по текущему ключу и направлению сортировки.
 function AuthorToday:filteredLibraryWorks()
     local lib = self:ensureLibraryState()
+    -- полка «Отмеченные» — локальные отметки «синхронизировать отмеченные»
+    local marks = lib.filter == "Marked" and selectedWorks() or nil
     local shown = {}
     for _, work in ipairs(lib.works) do
-        if lib.filter == "all" or (work.inLibraryState or "") == lib.filter then
+        if lib.filter == "all"
+            or (marks ~= nil and marks[tostring(work.id)])
+            or (marks == nil and (work.inLibraryState or "") == lib.filter) then
             local view = enrichWork(work)
             -- Статус известен не для всех книг: с мобильного API (вход по
             -- паролю/токену) приходит isFinished, при входе по кукам — только
@@ -1075,9 +1125,10 @@ function AuthorToday:buildLibraryItems()
             self:openSubmenu(_("Фильтр по завершённости"), self.buildStatusFilterItems)
         end,
     }
-    if not Storage:read("web_mode") then
-        -- форма и жанр работают только с данными мобильного API; в
-        -- cookie-режиме строки не показываются вовсе — никаких заглушек
+    -- форма и жанр приходят с мобильного API: при входе по паролю/токену —
+    -- всегда, в cookie-режиме — тоже (Bearer выдаётся по кукам одним
+    -- запросом); строк не видно только когда веб-сессии нет вовсе
+    if not Storage:read("web_mode") or (Storage:read("user_name") or "") ~= "" then
         items[#items + 1] = {
             text = T(_("Форма: %1"), lib.filter_form
                 and tostring(workFormLabel(lib.filter_form) or lib.filter_form) or _("любая")),
@@ -1573,7 +1624,6 @@ end
 -- ------------------------------------------------------------------
 
 function AuthorToday:buildSettingsItems()
-    local shelves = Storage:read("shelves")
     local has_login = (Storage:read("login") or "") ~= ""
     local user_name = Storage:read("user_name")
 
@@ -1589,12 +1639,13 @@ function AuthorToday:buildSettingsItems()
             end,
         },
     }
-    -- тумблеры трёх полок: одинаковая логика, разные подписи (SHELF_LABELS).
+    -- тумблеры четырёх полок: одинаковая логика, разные подписи (SHELF_LABELS).
     -- ВАЖНО: фиктивная переменная цикла «for _, …» затеняет gettext-«_» в теле
     -- (вызов _() падает: number is not callable), а «for key in ipairs» даёт
     -- индексы 1..3 вместо значений — получалось «Полка %1» без названия
     -- полки. Поэтому числовой цикл: значение берётся по индексу.
-    local shelf_keys = { "Reading", "Saved", "Finished" }
+    local shelves = allowedShelves()
+    local shelf_keys = { "Reading", "Saved", "Finished", "Marked" }
     for shelf_index = 1, #shelf_keys do
         local shelf_state = shelf_keys[shelf_index]
         items[#items + 1] = {

@@ -40,11 +40,13 @@ local AuthorTodayStorage = {
         login = "",
         password = "",
         api_token = "",
+        api_token_expires = nil,     -- срок действия api_token (ISO, AccessToken.expires)
         trusted_code = "",
         user_id = nil,
         user_name = nil,
         cookies = {},
-        shelves = { Reading = true, Saved = true, Finished = false },
+        shelves = { Reading = true, Saved = true, Finished = false, Marked = true },
+        library_api_sync = nil,      -- ISO-время последнего diff-обновления библиотеки
         update_mode = "incremental", -- глобальный режим: "incremental" | "full"
         add_cover = true,            -- глобально качать обложку
         add_images = false,          -- глобально качать картинки в главах

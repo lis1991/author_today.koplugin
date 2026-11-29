@@ -798,8 +798,24 @@ for _, item in ipairs(plugin:buildSettingsItems()) do
 end
 settings_text = table.concat(settings_text, "\n")
 check("в настройках есть тумблер «Читаю»", settings_text:find("«Читаю»", 1, true) ~= nil)
-check("в настройках есть тумблер «Сохранённые»", settings_text:find("«Сохранённые»", 1, true) ~= nil)
+check("в настройках есть тумблер «Отложено» (бывшая «Сохранённые»)",
+    settings_text:find("«Отложено»", 1, true) ~= nil
+    and settings_text:find("«Сохранённые»", 1, true) == nil)
 check("в настройках есть тумблер «Прочитанные»", settings_text:find("«Прочитанные»", 1, true) ~= nil)
+check("в настройках есть тумблер «Отмеченные»", settings_text:find("«Отмеченные»", 1, true) ~= nil)
+-- полка «Отмеченные» включена по умолчанию (в т.ч. для старых установок
+-- без этого флага в настройках — проверяем через текст тумблера)
+Storage:write("shelves", { Reading = true, Saved = true, Finished = false })
+do
+    local old_texts = {}
+    for _, item in ipairs(plugin:buildSettingsItems()) do
+        old_texts[#old_texts + 1] = tostring(item.text)
+    end
+    check("«Отмеченные» синхронизируется по умолчанию (старые установки)",
+        table.concat(old_texts, "\n"):find("«Отмеченные»: синхронизировать", 1, true) ~= nil)
+    Storage:write("shelves", nil)
+    plugin:buildSettingsItems() -- пересоздать с дефолтами
+end
 
 -- Регрессия «Меню "синхронизировать полки с сайта" убрать».
 local root_items = plugin:buildMainMenuItems()
@@ -845,8 +861,26 @@ end
 cookie_lib_text = table.concat(cookie_lib_text, "\n")
 Storage:write("web_mode", nil)
 plugin._lib = nil
-check("в cookie-режиме нет строки «Форма:»", cookie_lib_text:find("Форма: ", 1, true) == nil)
-check("в cookie-режиме нет строки «Жанр:»", cookie_lib_text:find("Жанр: ", 1, true) == nil)
+check("в cookie-режиме без веб-сессии нет строки «Форма:»", cookie_lib_text:find("Форма: ", 1, true) == nil)
+check("в cookie-режиме без веб-сессии нет строки «Жанр:»", cookie_lib_text:find("Жанр: ", 1, true) == nil)
+
+-- в cookie-режиме с веб-сессией (user_name задан) Bearer выдаётся по кукам,
+-- поэтому строки формы/жанра показываются и там
+Storage:write("web_mode", true)
+Storage:write("user_name", "tester")
+plugin._lib = nil
+local cookie_session_text = {}
+for _, item in ipairs(plugin:buildLibraryItems()) do
+    cookie_session_text[#cookie_session_text + 1] = tostring(item.text)
+end
+cookie_session_text = table.concat(cookie_session_text, "\n")
+Storage:write("web_mode", nil)
+Storage:write("user_name", nil)
+plugin._lib = nil
+check("cookie-режим с сессией: строка «Форма:» есть",
+    cookie_session_text:find("Форма: ", 1, true) ~= nil)
+check("cookie-режим с сессией: строка «Жанр:» есть",
+    cookie_session_text:find("Жанр: ", 1, true) ~= nil)
 
 -- Подменю жанра: без каталога — явная кнопка загрузки (не пустая заглушка),
 -- с каталогом — радио-список жанров.
@@ -965,20 +999,86 @@ if shelf_row then
         and #plugin._menu_stack == 3)
     local saved_row
     for _, item in ipairs(plugin._menu_container[1].item_table) do
-        if tostring(item.text):find("«Сохранённые»") then saved_row = item end
+        if tostring(item.text):find("«Отложено»") then saved_row = item end
     end
     if saved_row then
         saved_row.callback()
         check("выбор полки возвращает в меню библиотеки", plugin._menu_stack ~= nil
             and #plugin._menu_stack == 2)
-        check("полка «Сохранённые» выбрана", plugin._lib and plugin._lib.filter == "Saved")
+        check("полка «Отложено» выбрана", plugin._lib and plugin._lib.filter == "Saved")
     else
-        check("строка-радио «Сохранённые» найдена в подменю полок", false)
+        check("строка-радио «Отложено» найдена в подменю полок", false)
     end
 else
     check("строка «Полка:» найдена в меню библиотеки", false)
 end
 plugin:closeMenu()
+
+-- ------------------------------------------------------------------
+-- API-обновление библиотеки (user-library-diff) и сортировки на реальных
+-- форматах сервера: живой ответ API содержит ISO-даты с дробной частью
+-- разной длины («.01Z», «.523Z»), lastReadTime заполнен не у всех книг.
+-- ------------------------------------------------------------------
+
+check("parseIsoDate: полный ISO сервера", ATUtils.parseIsoDate("2026-11-28T19:08:35.01Z") ~= nil)
+check("parseIsoDate: дата без времени", ATUtils.parseIsoDate("2024-01-01") ~= nil)
+check("parseIsoDate: мусор/пусто", ATUtils.parseIsoDate("abc") == nil
+    and ATUtils.parseIsoDate(nil) == nil and ATUtils.parseIsoDate("") == nil)
+
+-- сортировка по последнему чтению: реальные ISO-строки, дробная часть
+-- разной длины; без даты — в конец
+local real_iso = {
+    { id = 1, lastReadTime = "2026-11-28T19:08:35.01Z" },
+    { id = 2, lastReadTime = "2026-11-28T19:12:03.31Z" },
+    { id = 3, lastReadTime = "2026-11-01T10:00:00.523Z" },
+    { id = 4 },
+}
+check("sort last_read (реальный ISO сервера): 2,1,3,4",
+    ids_of(real_iso, "last_read") == "2,1,3,4", ids_of(real_iso, "last_read"))
+
+-- слияние библиотеки с diff-ответом: обновление на месте, новые в конец,
+-- удалённые — прочь
+local merged, fresh = ATUtils.mergeLibraryDiff(
+    { { id = 1, title = "старая 1" }, { id = 2, title = "старая 2" } },
+    { { id = 2, title = "обновлённая 2" }, { id = 3, title = "новая 3" } },
+    { 1 })
+check("merge diff: 2 книги после удаления+добавления", #merged == 2, tostring(#merged))
+check("merge diff: обновление на месте", merged[1].id == 2
+    and merged[1].title == "обновлённая 2")
+check("merge diff: новая книга в конце", merged[2].id == 3 and fresh == 1, tostring(fresh))
+local only_new = ATUtils.mergeLibraryDiff(nil, { { id = 5, title = "x" } }, nil)
+check("merge diff: пустой кеш — все новые", #only_new == 1 and only_new[1].id == 5)
+
+-- полка «Отмеченные»: только книги с отметкой «синхронизировать отмеченные»
+Storage:write("library_cache", { works = {
+    { id = 1, title = "А", authorFIO = "X", inLibraryState = "Reading" },
+    { id = 2, title = "Б", authorFIO = "X", inLibraryState = "Saved" },
+    { id = 3, title = "В", authorFIO = "X", inLibraryState = "Finished" },
+}, cached_at = os.time() })
+Storage:write("selected_works", { ["2"] = true, ["3"] = true })
+plugin._lib = nil
+plugin:ensureLibraryState().filter = "Marked"
+local marked_shelf = plugin:filteredLibraryWorks()
+check("полка «Отмеченные»: только отмеченные", #marked_shelf == 2
+    and marked_shelf[1].id == 2 and marked_shelf[2].id == 3, tostring(#marked_shelf))
+plugin._lib.filter = "all"
+check("подменю полок: 5 пунктов (все/Читаю/Отложено/Прочитанные/Отмеченные)",
+    #plugin:buildShelfItems() == 5, tostring(#plugin:buildShelfItems()))
+
+-- синхронизация полок: отмеченные книги попадают в синк даже если их полка
+-- выключена; не отмеченные книги с выключенной полкой — нет
+local sync_sel = plugin:filterWorksByShelves({
+    { id = 1, inLibraryState = "Reading" },
+    { id = 2, inLibraryState = "Saved" },
+    { id = 3, inLibraryState = "Finished" }, -- полка Finished выключена, id3 отмечена
+    { id = 4, inLibraryState = "None" },     -- не на полке и не отмечена
+})
+check("синк полок: полки + отмеченные", #sync_sel == 3
+    and sync_sel[1].id == 1 and sync_sel[2].id == 2 and sync_sel[3].id == 3,
+    tostring(#sync_sel))
+Storage:write("library_cache", nil)
+Storage:write("selected_works", nil)
+plugin._lib = nil
 
 -- Регрессии «фильтрация по статусу не работает» и «сортировки не происходит»:
 -- точный сценарий пользователя — на полке «Читаю» N книг, из них часть
