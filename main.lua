@@ -65,51 +65,18 @@ local AuthorToday = WidgetContainer:extend{
 }
 
 -- ------------------------------------------------------------------
--- Файловые помощники
--- ------------------------------------------------------------------
-
-local function dirname(path)
-    return path:match("^(.*)/[^/]+") or "."
-end
-
-local function ensureDir(path)
-    local ok, util = pcall(require, "util")
-    if ok and util.makePath then
-        util.makePath(path)
-        return
-    end
-    -- резервный вариант: по одному уровню
-    local lfs_ok, lfs = pcall(require, "libs/libkoreader-lfs")
-    if not lfs_ok then return end
-    local parts = {}
-    for part in path:gmatch("[^/]+") do parts[#parts + 1] = part end
-    local current = path:sub(1, 1) == "/" and "" or nil
-    for _, part in ipairs(parts) do
-        current = current and (current .. "/" .. part) or part
-        pcall(lfs.mkdir, current)
-    end
-end
-
-local function writeFile(path, data)
-    ensureDir(dirname(path))
-    local file, err = io.open(path, "wb")
-    if not file then return false, err end
-    file:write(data)
-    file:close()
-    return true
-end
-
-local function readFile(path)
-    local file = io.open(path, "rb")
-    if not file then return nil end
-    local data = file:read("*a")
-    file:close()
-    return data
-end
-
--- ------------------------------------------------------------------
 -- Общие помощники
 -- ------------------------------------------------------------------
+
+-- Короткие обёртки сообщений (вместо повторов UIManager:show(InfoMessage…)).
+local function showInfo(text, timeout)
+    UIManager:show(InfoMessage:new{ text = text, timeout = timeout or 5 })
+end
+
+-- Сообщение об ошибке с единым префиксом плагина.
+local function showError(error_text, timeout)
+    showInfo(_("Author.Today: ") .. (error_text or "?"), timeout)
+end
 
 -- Распознаёт id книги из произвольной вставки: адрес страницы
 -- (…/work/12345, …/reader/12345) или просто число.
@@ -203,6 +170,17 @@ local function allowedShelves()
     return Storage:read("shelves") or {}
 end
 
+-- Отметки «синхронизировать отмеченные»: { [workId] = true } (значение по
+-- умолчанию — пустая таблица, см. Storage.defaults).
+local function selectedWorks()
+    return Storage:read("selected_works") or {}
+end
+
+-- Подпись книги в списках: «Автор — Название» (без автора, если пусто).
+local function authorTitleLabel(author, title, fallback)
+    return (author and author ~= "" and (author .. " — ") or "") .. (title or fallback or "")
+end
+
 -- Выполняет callback сразу при наличии сети, иначе — откладывает до
 -- подключения (KOReader сам предложит включить Wi-Fi).
 local function connectedOrWait(callback)
@@ -213,6 +191,14 @@ local function connectedOrWait(callback)
     end
     callback()
     return true
+end
+
+-- Сетевая операция в Trapper-обёртке: общая оболочка для всех действий,
+-- ходящих в сеть (при отсутствии сети — откладывается до подключения).
+local function networkJob(callback)
+    connectedOrWait(function()
+        Trapper:wrap(callback)
+    end)
 end
 
 -- Однострочный диалог ввода (общий для настроек)
@@ -417,15 +403,11 @@ function AuthorToday:popMenu()
 end
 
 -- Перерисовать текущий уровень (после изменения настроек/отметок/списков).
+-- Безопасно вызывать из диалогов: если меню закрыто, ничего не рисует.
 function AuthorToday:refreshMenu()
     if self._menu_stack and #self._menu_stack > 0 then
         self:renderMenu()
     end
-end
-
--- Перерисовать меню, если оно открыто (безопасно вызывать из диалогов).
-function AuthorToday:refreshMenuSafe()
-    self:refreshMenu()
 end
 
 -- Закрыть все окна плагина.
@@ -439,16 +421,14 @@ end
 -- ------------------------------------------------------------------
 
 function AuthorToday:countSelectedWorks()
-    local selected = Storage:read("selected_works") or {}
     local count = 0
-    for _ in pairs(selected) do count = count + 1 end
+    for _ in pairs(selectedWorks()) do count = count + 1 end
     return count
 end
 
 -- Список отмеченных книг: обогащаем данными из кеша библиотеки и манифеста,
 -- чтобы в прогрессе синхронизации показывались названия, а не только id.
 function AuthorToday:getSelectedWorksList()
-    local selected = Storage:read("selected_works") or {}
     local by_id = {}
     local cache = Storage:read("library_cache")
     if cache and type(cache.works) == "table" then
@@ -457,7 +437,7 @@ function AuthorToday:getSelectedWorksList()
         end
     end
     local list = {}
-    for work_id in pairs(selected) do
+    for work_id in pairs(selectedWorks()) do
         local work = by_id[work_id] or Storage:getWork(work_id) or {}
         list[#list + 1] = {
             id = work_id,
@@ -536,8 +516,7 @@ function AuthorToday:prepareSync(need_session)
     local auth = Client:ensureAuth()
     if not auth.ok then
         Trapper:reset()
-        UIManager:show(InfoMessage:new{
-            text = _("Author.Today: ") .. (auth.error or "?"), timeout = 5 })
+        showError(auth.error)
         return false
     end
     if not need_session then return true end
@@ -545,8 +524,7 @@ function AuthorToday:prepareSync(need_session)
     local session = Client:ensureWebSession()
     if not session.ok then
         Trapper:reset()
-        UIManager:show(InfoMessage:new{
-            text = _("Author.Today: ") .. (session.error or "?"), timeout = 5 })
+        showError(session.error)
         return false
     end
     return true
@@ -606,15 +584,40 @@ end
 
 function AuthorToday:showSyncSummary(stats, failed_titles)
     Trapper:reset()
-    UIManager:show(InfoMessage:new{
-        text = self:buildSyncSummary(stats, failed_titles),
-        timeout = (stats.failed or 0) > 0 and 10 or 5,
-    })
+    showInfo(self:buildSyncSummary(stats, failed_titles),
+        (stats.failed or 0) > 0 and 10 or 5)
 end
 
 -- ------------------------------------------------------------------
 -- Синхронизация полок с сайта (с подтверждением)
 -- ------------------------------------------------------------------
+
+-- Единый запуск синхронизации списка книг: проверка входа → скачивание →
+-- итоговое сообщение. mark_last_sync — обновлять дату синхронизации библиотеки
+-- (для одиночных книг не обновляется).
+function AuthorToday:runSyncJob(works, mark_last_sync)
+    networkJob(function()
+        if not self:prepareSync() then return end
+        local stats, failed = self:syncWorksList(works)
+        if mark_last_sync then
+            Storage:write("library_last_sync", os.time())
+        end
+        self:refreshMenu()
+        self:showSyncSummary(stats, failed)
+    end)
+end
+
+-- Книги на полках, разрешённых к синхронизации (настройки полок).
+function AuthorToday:filterWorksByShelves(works)
+    local shelves = allowedShelves()
+    local selected = {}
+    for _, work in ipairs(works) do
+        if shelves[work.inLibraryState or "None"] then
+            selected[#selected + 1] = work
+        end
+    end
+    return selected
+end
 
 --[[
 «Синхронизировать полки с сайта»: сначала загружается список библиотеки,
@@ -628,24 +631,16 @@ function AuthorToday:syncLibrary()
             local library = self:fetchLibrary()
             if not library.ok then
                 Trapper:reset()
-                UIManager:show(InfoMessage:new{
-                    text = _("Author.Today: ") .. (library.error or "?"), timeout = 6 })
+                showError(library.error, 6)
                 return
             end
 
             local shelves = allowedShelves()
-            local selected = {}
-            for _, work in ipairs(library.works) do
-                local state = work.inLibraryState or "None"
-                if shelves[state] then selected[#selected + 1] = work end
-            end
+            local selected = self:filterWorksByShelves(library.works)
             Trapper:reset()
 
             if #selected == 0 then
-                UIManager:show(InfoMessage:new{
-                    text = _("В библиотеке нет книг на выбранных полках.\nПроверьте: Настройки → полки «Читаю/Сохранённые/Прочитанные»."),
-                    timeout = 6,
-                })
+                showInfo(_("В библиотеке нет книг на выбранных полках.\nПроверьте: Настройки → полки «Читаю/Сохранённые/Прочитанные»."), 6)
                 return
             end
 
@@ -660,15 +655,7 @@ function AuthorToday:syncLibrary()
                 ok_text = _("Синхронизировать"),
                 cancel_text = _("Отмена"),
                 ok_callback = function()
-                    connectedOrWait(function()
-                        Trapper:wrap(function()
-                            if not self:prepareSync() then return end
-                            local stats, failed = self:syncWorksList(selected)
-                            Storage:write("library_last_sync", os.time())
-                            self:refreshMenuSafe()
-                            self:showSyncSummary(stats, failed)
-                        end)
-                    end)
+                    self:runSyncJob(selected, true)
                 end,
             })
         end)
@@ -686,10 +673,7 @@ end
 function AuthorToday:syncMarked()
     local selected_list = self:getSelectedWorksList()
     if #selected_list == 0 then
-        UIManager:show(InfoMessage:new{
-            text = _("Отмеченных книг нет.\nОтметьте их в «Моя библиотека»: тап по книге → «Отметить для синхронизации», или кнопками «Отметить показанные»."),
-            timeout = 8,
-        })
+        showInfo(_("Отмеченных книг нет.\nОтметьте их в «Моя библиотека»: тап по книге → «Отметить для синхронизации», или кнопками «Отметить показанные»."), 8)
         return
     end
     UIManager:show(ConfirmBox:new{
@@ -697,29 +681,14 @@ function AuthorToday:syncMarked()
         ok_text = _("Синхронизировать"),
         cancel_text = _("Отмена"),
         ok_callback = function()
-            connectedOrWait(function()
-                Trapper:wrap(function()
-                    if not self:prepareSync() then return end
-                    local stats, failed = self:syncWorksList(selected_list)
-                    Storage:write("library_last_sync", os.time())
-                    self:refreshMenuSafe()
-                    self:showSyncSummary(stats, failed)
-                end)
-            end)
+            self:runSyncJob(selected_list, true)
         end,
     })
 end
 
 -- Скачивает/обновляет одну книгу (из браузера библиотеки).
 function AuthorToday:syncSingleWork(lib_work)
-    connectedOrWait(function()
-        Trapper:wrap(function()
-            if not self:prepareSync() then return end
-            local stats, failed = self:syncWorksList({ lib_work })
-            self:refreshMenuSafe()
-            self:showSyncSummary(stats, failed)
-        end)
-    end)
+    self:runSyncJob({ lib_work })
 end
 
 -- ------------------------------------------------------------------
@@ -747,34 +716,39 @@ function AuthorToday:openLibraryBrowser()
     self:openSubmenu(_("Моя библиотека"), self.buildLibraryItems)
 end
 
-function AuthorToday:buildFilterItems()
-    local lib = self:ensureLibraryState()
-    local sub = {}
-    for _, key in ipairs({ "all", "Reading", "Saved", "Finished" }) do
-        sub[#sub + 1] = {
-            text = (lib.filter == key and "●  " or "     ") .. SHELF_LABELS[key],
+-- Пункты-«радиокнопки»: маркер «●» у выбранного значения, выбор устанавливает
+-- значение (set_value) и возвращается на предыдущий уровень меню.
+function AuthorToday:radioItems(entries, current, set_value)
+    local items = {}
+    for _, entry in ipairs(entries) do
+        items[#items + 1] = {
+            text = (current == entry.value and "●  " or "     ") .. entry.label,
             callback = function()
-                lib.filter = key
-                self:popMenu() -- вернуться к списку (он перерисуется с новым фильтром)
-            end,
-        }
-    end
-    return sub
-end
-
-function AuthorToday:buildSortItems()
-    local lib = self:ensureLibraryState()
-    local sub = {}
-    for _, key in ipairs(SORT_KEYS) do
-        sub[#sub + 1] = {
-            text = (lib.sort == key and "●  " or "     ") .. SORT_LABELS[key],
-            callback = function()
-                lib.sort = key
+                set_value(entry.value)
                 self:popMenu()
             end,
         }
     end
-    return sub
+    return items
+end
+
+function AuthorToday:buildFilterItems()
+    local lib = self:ensureLibraryState()
+    return self:radioItems({
+        { value = "all", label = SHELF_LABELS.all },
+        { value = "Reading", label = SHELF_LABELS.Reading },
+        { value = "Saved", label = SHELF_LABELS.Saved },
+        { value = "Finished", label = SHELF_LABELS.Finished },
+    }, lib.filter, function(value) lib.filter = value end)
+end
+
+function AuthorToday:buildSortItems()
+    local lib = self:ensureLibraryState()
+    local entries = {}
+    for _, key in ipairs(SORT_KEYS) do
+        entries[#entries + 1] = { value = key, label = SORT_LABELS[key] }
+    end
+    return self:radioItems(entries, lib.sort, function(value) lib.sort = value end)
 end
 
 -- Список доступных форм произведения по кешу библиотеки (+ данные манифеста).
@@ -796,32 +770,19 @@ end
 
 function AuthorToday:buildFormFilterItems()
     local lib = self:ensureLibraryState()
-    local sub = {
-        {
-            text = (lib.filter_form == nil and "●  " or "     ") .. _("Все формы"),
-            callback = function()
-                lib.filter_form = nil
-                self:popMenu()
-            end,
-        },
-    }
     local forms = self:availableWorkForms()
+    local entries = { { value = nil, label = _("Все формы") } }
+    for _, form in ipairs(forms) do
+        entries[#entries + 1] = { value = form, label = tostring(workFormLabel(form) or form) }
+    end
+    local items = self:radioItems(entries, lib.filter_form, function(value) lib.filter_form = value end)
     if #forms == 0 then
-        sub[#sub + 1] = {
+        table.insert(items, 2, {
             text = _("Формы появятся после обновления списка и скачивания книг (поле workForm приходит с деталями книги)."),
             callback = function() end,
-        }
+        })
     end
-    for _, form in ipairs(forms) do
-        sub[#sub + 1] = {
-            text = (lib.filter_form == form and "●  " or "     ") .. tostring(workFormLabel(form) or form),
-            callback = function()
-                lib.filter_form = form
-                self:popMenu()
-            end,
-        }
-    end
-    return sub
+    return items
 end
 
 -- Список жанров: теги из кеша библиотеки (+ теги скачанных книг из манифеста).
@@ -843,70 +804,39 @@ end
 
 function AuthorToday:buildGenreFilterItems()
     local lib = self:ensureLibraryState()
-    local sub = {
-        {
-            text = (lib.filter_genre == nil and "●  " or "     ") .. _("Все жанры"),
-            callback = function()
-                lib.filter_genre = nil
-                self:popMenu()
-            end,
-        },
-        {
-            text = (lib.filter_genre == "" and "●  " or "     ") .. _("Без жанра"),
-            callback = function()
-                lib.filter_genre = ""
-                self:popMenu()
-            end,
-        },
+    local entries = {
+        { value = nil, label = _("Все жанры") },
+        { value = "", label = _("Без жанра") },
     }
     local genres = self:availableGenres()
+    for _, genre in ipairs(genres) do
+        entries[#entries + 1] = { value = genre, label = genre }
+    end
+    local items = self:radioItems(entries, lib.filter_genre, function(value) lib.filter_genre = value end)
     if #genres == 0 then
-        sub[#sub + 1] = {
+        table.insert(items, 3, {
             text = _("Жанры появятся после скачивания книг (теги приходят с деталями книги)."),
             callback = function() end,
-        }
-    end
-    for _, genre in ipairs(genres) do
-        sub[#sub + 1] = {
-            text = (lib.filter_genre == genre and "●  " or "     ") .. genre,
-            callback = function()
-                lib.filter_genre = genre
-                self:popMenu()
-            end,
-        }
+        })
     end
     if not Storage:read("web_mode") and #lib.works > 0 then
-        sub[#sub + 1] = {
+        items[#items + 1] = {
             text = _("Собрать жанры всех книг с сервера"),
             callback = function()
                 self:collectGenresFromServer()
             end,
         }
     end
-    return sub
+    return items
 end
 
 function AuthorToday:buildStatusFilterItems()
     local lib = self:ensureLibraryState()
-    local sub = {
-        {
-            text = (lib.filter_status == nil and "●  " or "     ") .. _("Все"),
-            callback = function()
-                lib.filter_status = nil
-                self:popMenu()
-            end,
-        },
-    }
-    for _, key in ipairs({ "finished", "ongoing" }) do
-        sub[#sub + 1] = {
-            text = (lib.filter_status == key and "●  " or "     ") .. STATUS_LABELS[key],
-            callback = function()
-                lib.filter_status = key
-                self:popMenu()
-            end,
-        }
-    end
-    return sub
+    return self:radioItems({
+        { value = nil, label = _("Все") },
+        { value = "finished", label = STATUS_LABELS.finished },
+        { value = "ongoing", label = STATUS_LABELS.ongoing },
+    }, lib.filter_status, function(value) lib.filter_status = value end)
 end
 
 -- Единый поиск: название, автор, цикл.
@@ -917,7 +847,7 @@ function AuthorToday:editLibrarySearch()
         "фрагмент названия, имени автора или цикла", nil, function(value)
         value = ATUtils.trim(value or "")
         lib.query = value ~= "" and ATUtils.lower(value) or nil
-        self:refreshMenuSafe()
+        self:refreshMenu()
     end)
 end
 
@@ -959,7 +889,7 @@ end
 
 function AuthorToday:buildLibraryItems()
     local lib = self:ensureLibraryState()
-    local selected = Storage:read("selected_works") or {}
+    local selected = selectedWorks()
     local items = {}
 
     local shown = self:filteredLibraryWorks()
@@ -1035,7 +965,7 @@ function AuthorToday:buildLibraryItems()
     items[#items + 1] = {
         text = T(_("Отметить показанные (%1)"), #shown),
         callback = function()
-            local sel = Storage:read("selected_works") or {}
+            local sel = selectedWorks()
             for _, work in ipairs(shown) do sel[tostring(work.id)] = true end
             Storage:write("selected_works", sel)
             self:refreshMenu()
@@ -1063,8 +993,7 @@ function AuthorToday:buildLibraryItems()
         local work_id = tostring(view.id)
         local is_selected = selected[work_id] and true or false
         local downloaded = Storage:getWork(work_id)
-        local title = (view.authorFIO and view.authorFIO ~= ""
-                and (view.authorFIO .. " — ") or "") .. (view.title or work_id)
+        local title = authorTitleLabel(view.authorFIO, view.title, work_id)
         local suffix = ""
         if downloaded then suffix = suffix .. " • скачана" end
         local shelf = shelfShortLabel(view.inLibraryState)
@@ -1087,7 +1016,7 @@ end
 -- Действия над одной книгой из браузера библиотеки.
 function AuthorToday:buildLibraryWorkItems(lib_work)
     local work_id = tostring(lib_work.id)
-    local selected = Storage:read("selected_works") or {}
+    local selected = selectedWorks()
     local downloaded = Storage:getWork(work_id)
     local items = {}
 
@@ -1126,43 +1055,17 @@ function AuthorToday:buildLibraryWorkItems(lib_work)
             and _("Снять отметку синхронизации")
             or _("Отметить для синхронизации"),
         callback = function()
-            local sel = Storage:read("selected_works") or {}
+            local sel = selectedWorks()
             if sel[work_id] then sel[work_id] = nil else sel[work_id] = true end
             Storage:write("selected_works", sel)
             self:refreshMenu()
         end,
     }
     if downloaded then
-        items[#items + 1] = {
-            text = _("Открыть книгу (потребует выхода из плагина)"),
-            callback = function()
-                self:openBook(downloaded.path, downloaded.title)
-            end,
-        }
-        items[#items + 1] = {
-            text = _("Настройки книги"),
-            callback = function()
-                local book_title = downloaded.title or work_id
-                self:openSubmenu(T(_("Настройки книги — %1"), book_title), function()
-                    return self:buildBookSettingsItems(work_id)
-                end)
-            end,
-        }
-        items[#items + 1] = {
-            text = _("Удалить скачанный файл и кеш"),
-            callback = function()
-                UIManager:show(ConfirmBox:new{
-                    text = T(_("Удалить «%1» и её кеш?"), downloaded.title or work_id),
-                    ok_text = _("Удалить"),
-                    ok_callback = function()
-                        pcall(os.remove, downloaded.path)
-                        Storage:removeWorkCache(work_id)
-                        Storage:removeWork(work_id)
-                        self:refreshMenu()
-                    end,
-                })
-            end,
-        }
+        for _, action in ipairs(self:downloadedWorkActions(downloaded,
+            _("Удалить скачанный файл и кеш"), function() self:refreshMenu() end)) do
+            items[#items + 1] = action
+        end
     else
         items[#items + 1] = {
             text = _("Настройки книги доступны после скачивания"),
@@ -1174,22 +1077,16 @@ end
 
 -- Обновление списка библиотеки с сервера (без скачивания книг).
 function AuthorToday:refreshLibraryList()
-    connectedOrWait(function()
-        Trapper:wrap(function()
-            if not self:prepareSync(false) then return end
-            local library = self:fetchLibrary()
-            Trapper:reset()
-            if library.ok then
-                self:refreshMenuSafe()
-                UIManager:show(InfoMessage:new{
-                    text = T(_("Список библиотеки обновлён: %1 книг."), #library.works),
-                    timeout = 4,
-                })
-            else
-                UIManager:show(InfoMessage:new{
-                    text = _("Author.Today: ") .. (library.error or "?"), timeout = 6 })
-            end
-        end)
+    networkJob(function()
+        if not self:prepareSync(false) then return end
+        local library = self:fetchLibrary()
+        Trapper:reset()
+        if library.ok then
+            self:refreshMenu()
+            showInfo(T(_("Список библиотеки обновлён: %1 книг."), #library.works), 4)
+        else
+            showError(library.error, 6)
+        end
     end)
 end
 
@@ -1213,8 +1110,7 @@ function AuthorToday:buildDownloadedItems()
         return items
     end
     for _, work in ipairs(works) do
-        local label = (work.author and work.author ~= ""
-                and (work.author .. " — ") or "") .. (work.title or work.id)
+        local label = authorTitleLabel(work.author, work.title, work.id)
         items[#items + 1] = {
             text = label,
             callback = function()
@@ -1227,19 +1123,37 @@ function AuthorToday:buildDownloadedItems()
     return items
 end
 
-function AuthorToday:buildDownloadedWorkItems(work)
+--[[
+Подтверждение удаления скачанной книги: файл, кеш, запись манифеста.
+after — что сделать после удаления (refreshMenu / popMenu в зависимости
+от того, из какого списка удаляют).
+]]
+function AuthorToday:confirmRemoveWork(work, after)
+    local work_id = tostring(work.id)
+    UIManager:show(ConfirmBox:new{
+        text = T(_("Удалить «%1» и её кеш?"), work.title or work_id),
+        ok_text = _("Удалить"),
+        ok_callback = function()
+            pcall(os.remove, work.path)
+            Storage:removeWorkCache(work_id)
+            Storage:removeWork(work_id)
+            if after then after() end
+        end,
+    })
+end
+
+--[[
+Общие действия над скачанной книгой: открыть, настройки, удалить.
+Используются и в браузере библиотеки, и в списке скачанных книг;
+текст пункта удаления и действие после удаления зависят от списка.
+]]
+function AuthorToday:downloadedWorkActions(work, delete_label, after_delete)
     local work_id = tostring(work.id)
     return {
         {
             text = _("Открыть книгу (потребует выхода из плагина)"),
             callback = function()
                 self:openBook(work.path, work.title)
-            end,
-        },
-        {
-            text = _("Обновить книгу"),
-            callback = function()
-                self:updateOneWork(work.id)
             end,
         },
         {
@@ -1251,21 +1165,24 @@ function AuthorToday:buildDownloadedWorkItems(work)
             end,
         },
         {
-            text = _("Удалить книгу и кеш"),
+            text = delete_label,
             callback = function()
-                UIManager:show(ConfirmBox:new{
-                    text = T(_("Удалить «%1» и её кеш?"), work.title or work_id),
-                    ok_text = _("Удалить"),
-                    ok_callback = function()
-                        pcall(os.remove, work.path)
-                        Storage:removeWorkCache(work_id)
-                        Storage:removeWork(work.id)
-                        self:popMenu() -- назад к списку скачанных (уже без книги)
-                    end,
-                })
+                self:confirmRemoveWork(work, after_delete)
             end,
         },
     }
+end
+
+function AuthorToday:buildDownloadedWorkItems(work)
+    local items = self:downloadedWorkActions(work, _("Удалить книгу и кеш"),
+        function() self:popMenu() end) -- назад к списку скачанных (уже без книги)
+    table.insert(items, 2, {
+        text = _("Обновить книгу"),
+        callback = function()
+            self:updateOneWork(work.id)
+        end,
+    })
+    return items
 end
 
 --[[
@@ -1294,21 +1211,13 @@ function AuthorToday:openBook(path, title, already_confirmed)
         ReaderUI:showReader(path)
     end)
     if not ok then
-        UIManager:show(InfoMessage:new{
-            text = _("Не удалось открыть файл: ") .. tostring(path), timeout = 4 })
+        showInfo(_("Не удалось открыть файл: ") .. tostring(path), 4)
     end
 end
 
 -- Обновление одной книги (из списка скачанных).
 function AuthorToday:updateOneWork(work_id)
-    connectedOrWait(function()
-        Trapper:wrap(function()
-            if not self:prepareSync() then return end
-            local stats, failed = self:syncWorksList({ { id = tostring(work_id) } })
-            self:refreshMenuSafe()
-            self:showSyncSummary(stats, failed)
-        end)
-    end)
+    self:runSyncJob({ { id = tostring(work_id) } })
 end
 
 -- ------------------------------------------------------------------
@@ -1318,18 +1227,10 @@ end
 -- Универсальный подменю-выбор значения per-book настройки: по выбору
 -- значение сохраняется и происходит возврат к настройкам книги.
 function AuthorToday:buildChoiceItems(work_id, key, choices)
-    local sub = {}
-    for _, choice in ipairs(choices) do
-        local current = select(1, Storage:workSetting(work_id, key))
-        sub[#sub + 1] = {
-            text = (current == choice.value and "●  " or "     ") .. choice.label,
-            callback = function()
-                Storage:setWorkSetting(work_id, key, choice.value)
-                self:popMenu() -- назад к настройкам книги (обновлённым)
-            end,
-        }
-    end
-    return sub
+    local current = select(1, Storage:workSetting(work_id, key))
+    return self:radioItems(choices, current, function(value)
+        Storage:setWorkSetting(work_id, key, value)
+    end)
 end
 
 function AuthorToday:buildBookSettingsItems(work_id)
@@ -1421,10 +1322,7 @@ function AuthorToday:downloadByInputDialog()
                         UIManager:close(dialog)
                         local work_id = parseWorkId(value)
                         if not work_id then
-                            UIManager:show(InfoMessage:new{
-                                text = _("Не удалось распознать id книги. Пример: author.today/work/12345"),
-                                timeout = 6,
-                            })
+                            showInfo(_("Не удалось распознать id книги. Пример: author.today/work/12345"), 6)
                             return
                         end
                         self:downloadWorkById(work_id)
@@ -1438,34 +1336,29 @@ function AuthorToday:downloadByInputDialog()
 end
 
 function AuthorToday:downloadWorkById(work_id)
-    connectedOrWait(function()
-        Trapper:wrap(function()
-            if not self:prepareSync() then return end
-            local stats, failed = self:syncWorksList({
-                { id = tostring(work_id), title = T(_("Книга %1"), work_id) },
-            })
-            local ok = (stats.fresh + stats.updated + stats.unchanged) > 0
-            if not ok then
-                Trapper:reset()
-                UIManager:show(InfoMessage:new{
-                    text = _("Ошибка скачивания: ") .. (failed and failed[1] or "?"),
-                    timeout = 10,
-                })
-                return
-            end
+    networkJob(function()
+        if not self:prepareSync() then return end
+        local stats, failed = self:syncWorksList({
+            { id = tostring(work_id), title = T(_("Книга %1"), work_id) },
+        })
+        local ok = (stats.fresh + stats.updated + stats.unchanged) > 0
+        if not ok then
             Trapper:reset()
-            local work = Storage:getWork(work_id)
-            self:refreshMenuSafe()
-            UIManager:show(ConfirmBox:new{
-                text = T(_("Книга скачана: %1\n\nОткрыть её сейчас? Операция потребует выхода из плагина."),
-                    work and work.title or tostring(work_id)),
-                ok_text = _("Да"),
-                cancel_text = _("Нет"),
-                ok_callback = function()
-                    if work and work.path then self:openBook(work.path, work.title, true) end
-                end,
-            })
-        end)
+            showInfo(_("Ошибка скачивания: ") .. (failed and failed[1] or "?"), 10)
+            return
+        end
+        Trapper:reset()
+        local work = Storage:getWork(work_id)
+        self:refreshMenu()
+        UIManager:show(ConfirmBox:new{
+            text = T(_("Книга скачана: %1\n\nОткрыть её сейчас? Операция потребует выхода из плагина."),
+                work and work.title or tostring(work_id)),
+            ok_text = _("Да"),
+            cancel_text = _("Нет"),
+            ok_callback = function()
+                if work and work.path then self:openBook(work.path, work.title, true) end
+            end,
+        })
     end)
 end
 
@@ -1482,37 +1375,27 @@ function AuthorToday:buildSettingsItems()
         and T(_("Аккаунт: %1"), user_name)
         or (has_login and _("Аккаунт: не проверен") or _("Аккаунт: не выполнен вход"))
 
-    return {
+    local items = {
         {
             text = account_title,
             callback = function()
                 self:openSubmenu(_("Аккаунт Author.Today"), self.buildAccountItems)
             end,
         },
-        {
-            text = T(_("Полка «Читаю»: %1"), shelves.Reading and _("синхронизировать") or _("пропускать")),
+    }
+    -- тумблеры трёх полок: одинаковая логика, разные подписи (SHELF_LABELS)
+    for _, state in ipairs({ "Reading", "Saved", "Finished" }) do
+        items[#items + 1] = {
+            text = T(_("Полка %1: %2"), SHELF_LABELS[state],
+                shelves[state] and _("синхронизировать") or _("пропускать")),
             callback = function()
-                shelves.Reading = not shelves.Reading
+                shelves[state] = not shelves[state]
                 Storage:write("shelves", shelves)
                 self:refreshMenu()
             end,
-        },
-        {
-            text = T(_("Полка «Сохранённые»: %1"), shelves.Saved and _("синхронизировать") or _("пропускать")),
-            callback = function()
-                shelves.Saved = not shelves.Saved
-                Storage:write("shelves", shelves)
-                self:refreshMenu()
-            end,
-        },
-        {
-            text = T(_("Полка «Прочитанные»: %1"), shelves.Finished and _("синхронизировать") or _("пропускать")),
-            callback = function()
-                shelves.Finished = not shelves.Finished
-                Storage:write("shelves", shelves)
-                self:refreshMenu()
-            end,
-        },
+        }
+    end
+    for _, item in ipairs({
         {
             text = T(_("Режим обновления: %1"),
                 Storage:read("update_mode") == "full" and _("полная перекачка") or _("только новые главы")),
@@ -1555,7 +1438,10 @@ function AuthorToday:buildSettingsItems()
                 self:editRequestDelay()
             end,
         },
-    }
+    }) do
+        items[#items + 1] = item
+    end
+    return items
 end
 
 function AuthorToday:buildAccountItems()
@@ -1587,26 +1473,18 @@ function AuthorToday:buildAccountItems()
         {
             text = _("Проверить вход"),
             callback = function()
-                connectedOrWait(function()
-                    Trapper:wrap(function()
-                        Trapper:info(_("Author.Today: проверка входа…"))
-                        local auth = Client:ensureAuth()
-                        Trapper:reset()
-                        if auth.ok then
-                            self:refreshMenuSafe()
-                            UIManager:show(InfoMessage:new{
-                                text = T(_("Вход выполнен: %1 (id %2)"),
-                                    auth.user and auth.user.name or "?",
-                                    auth.user and tostring(auth.user.id) or "?"),
-                                timeout = 5,
-                            })
-                        else
-                            UIManager:show(InfoMessage:new{
-                                text = _("Ошибка входа: ") .. (auth.error or "?"),
-                                timeout = 6,
-                            })
-                        end
-                    end)
+                networkJob(function()
+                    Trapper:info(_("Author.Today: проверка входа…"))
+                    local auth = Client:ensureAuth()
+                    Trapper:reset()
+                    if auth.ok then
+                        self:refreshMenu()
+                        showInfo(T(_("Вход выполнен: %1 (id %2)"),
+                            auth.user and auth.user.name or "?",
+                            auth.user and tostring(auth.user.id) or "?"), 5)
+                    else
+                        showInfo(_("Ошибка входа: ") .. (auth.error or "?"), 6)
+                    end
                 end)
             end,
         },
@@ -1617,7 +1495,7 @@ function AuthorToday:buildAccountItems()
                     text = _("Выйти из аккаунта Author.Today на этом устройстве?"),
                     ok_callback = function()
                         Client:logout()
-                        self:refreshMenuSafe()
+                        self:refreshMenu()
                     end,
                 })
             end,
@@ -1630,29 +1508,19 @@ function AuthorToday:editLoginPassword()
         Storage:write("login", ATUtils.trim(login))
         showInputDialog(_("Пароль Author.Today"), "", "пароль", "password", function(password)
             Storage:write("password", password or "")
-            connectedOrWait(function()
-                Trapper:wrap(function()
-                    Trapper:info(_("Author.Today: вход…"))
-                    local result = Client:loginPassword(Storage:read("login"), Storage:read("password"))
-                    Trapper:reset()
-                    if result.ok then
-                        self:refreshMenuSafe()
-                        UIManager:show(InfoMessage:new{
-                            text = _("Вход выполнен.") .. (result.user and result.user.name and (" " .. result.user.name) or ""),
-                            timeout = 4,
-                        })
-                    elseif result.need_code then
-                        UIManager:show(InfoMessage:new{
-                            text = _("Требуется код двухфакторной проверки. Введите его: Меню → Настройки → Аккаунт → Ввести код 2FA."),
-                            timeout = 8,
-                        })
-                    else
-                        UIManager:show(InfoMessage:new{
-                            text = _("Ошибка входа: ") .. (result.error or "?"),
-                            timeout = 6,
-                        })
-                    end
-                end)
+            networkJob(function()
+                Trapper:info(_("Author.Today: вход…"))
+                local result = Client:loginPassword(Storage:read("login"), Storage:read("password"))
+                Trapper:reset()
+                if result.ok then
+                    self:refreshMenu()
+                    showInfo(_("Вход выполнен.")
+                        .. (result.user and result.user.name and (" " .. result.user.name) or ""), 4)
+                elseif result.need_code then
+                    showInfo(_("Требуется код двухфакторной проверки. Введите его: Меню → Настройки → Аккаунт → Ввести код 2FA."), 8)
+                else
+                    showInfo(_("Ошибка входа: ") .. (result.error or "?"), 6)
+                end
             end)
         end)
     end)
@@ -1663,27 +1531,19 @@ function AuthorToday:edit2FACode()
         local login = Storage:read("login")
         local password = Storage:read("password")
         if login == "" or password == "" then
-            UIManager:show(InfoMessage:new{
-                text = _("Сначала сохраните логин и пароль в настройках аккаунта."),
-                timeout = 5,
-            })
+            showInfo(_("Сначала сохраните логин и пароль в настройках аккаунта."), 5)
             return
         end
-        connectedOrWait(function()
-            Trapper:wrap(function()
-                Trapper:info(_("Author.Today: вход с кодом…"))
-                local result = Client:loginPassword(login, password, ATUtils.trim(code))
-                Trapper:reset()
-                if result.ok then
-                    self:refreshMenuSafe()
-                    UIManager:show(InfoMessage:new{ text = _("Вход выполнен."), timeout = 4 })
-                else
-                    UIManager:show(InfoMessage:new{
-                        text = _("Ошибка входа: ") .. (result.error or "?"),
-                        timeout = 6,
-                    })
-                end
-            end)
+        networkJob(function()
+            Trapper:info(_("Author.Today: вход с кодом…"))
+            local result = Client:loginPassword(login, password, ATUtils.trim(code))
+            Trapper:reset()
+            if result.ok then
+                self:refreshMenu()
+                showInfo(_("Вход выполнен."), 4)
+            else
+                showInfo(_("Ошибка входа: ") .. (result.error or "?"), 6)
+            end
         end)
     end)
 end
@@ -1695,25 +1555,17 @@ function AuthorToday:editApiToken()
         nil, function(token)
         token = ATUtils.trim(token or "")
         if token == "" then return end
-        connectedOrWait(function()
-            Trapper:wrap(function()
-                Trapper:info(_("Author.Today: проверка токена…"))
-                local result = Client:loginWithToken(token)
-                Trapper:reset()
-                if result.ok then
-                    self:refreshMenuSafe()
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Токен принят. Пользователь: %1"),
-                            result.user and result.user.name or "?"),
-                        timeout = 5,
-                    })
-                else
-                    UIManager:show(InfoMessage:new{
-                        text = _("Токен не принят: ") .. (result.error or "?"),
-                        timeout = 6,
-                    })
-                end
-            end)
+        networkJob(function()
+            Trapper:info(_("Author.Today: проверка токена…"))
+            local result = Client:loginWithToken(token)
+            Trapper:reset()
+            if result.ok then
+                self:refreshMenu()
+                showInfo(T(_("Токен принят. Пользователь: %1"),
+                    result.user and result.user.name or "?"), 5)
+            else
+                showInfo(_("Токен не принят: ") .. (result.error or "?"), 6)
+            end
         end)
     end)
 end
@@ -1725,38 +1577,30 @@ function AuthorToday:loginByCookieFile()
     local function importFromFile(path)
         local file = io.open(path, "rb")
         if not file then
-            UIManager:show(InfoMessage:new{
-                text = _("Не удалось открыть файл: ") .. tostring(path), timeout = 5 })
+            showInfo(_("Не удалось открыть файл: ") .. tostring(path), 5)
             return
         end
         local text = file:read("*a")
         file:close()
-        connectedOrWait(function()
-            Trapper:wrap(function()
-                Trapper:info(_("Author.Today: импорт кук…"))
-                local imported = Client:importCookieJar(text)
-                if not imported.ok then
-                    Trapper:reset()
-                    UIManager:show(InfoMessage:new{
-                        text = _("Куки не приняты: ") .. (imported.error or "?"), timeout = 6 })
-                    return
-                end
-                Trapper:info(_("Author.Today: проверка веб-сессии…"))
-                local result = Client:checkWebSession()
+        networkJob(function()
+            Trapper:info(_("Author.Today: импорт кук…"))
+            local imported = Client:importCookieJar(text)
+            if not imported.ok then
                 Trapper:reset()
-                if result.ok then
-                    self:refreshMenuSafe()
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Вход по кукам выполнен: %1 (id %2).\nДоступны синхронизация полок и скачивание книг."),
-                            result.user and result.user.name or "?",
-                            tostring(result.user and result.user.id or "?")),
-                        timeout = 6,
-                    })
-                else
-                    UIManager:show(InfoMessage:new{
-                        text = _("Куки не приняты: ") .. (result.error or "?"), timeout = 7 })
-                end
-            end)
+                showInfo(_("Куки не приняты: ") .. (imported.error or "?"), 6)
+                return
+            end
+            Trapper:info(_("Author.Today: проверка веб-сессии…"))
+            local result = Client:checkWebSession()
+            Trapper:reset()
+            if result.ok then
+                self:refreshMenu()
+                showInfo(T(_("Вход по кукам выполнен: %1 (id %2).\nДоступны синхронизация полок и скачивание книг."),
+                    result.user and result.user.name or "?",
+                    tostring(result.user and result.user.id or "?")), 6)
+            else
+                showInfo(_("Куки не приняты: ") .. (result.error or "?"), 7)
+            end
         end)
     end
 
@@ -1787,9 +1631,9 @@ function AuthorToday:editDownloadFolder()
         folder = ATUtils.trim(folder)
         if folder ~= "" then
             Storage:write("download_folder", folder)
-            ensureDir(folder)
+            Storage:ensureDir(folder)
         end
-        self:refreshMenuSafe()
+        self:refreshMenu()
     end)
 end
 
@@ -1799,7 +1643,7 @@ function AuthorToday:editRequestDelay()
         if delay and delay >= 0.2 and delay <= 10 then
             Storage:write("request_delay", delay)
         end
-        self:refreshMenuSafe()
+        self:refreshMenu()
     end)
 end
 
@@ -1812,36 +1656,26 @@ end
 -- обычно заканчивается ещё до загрузки обложек.
 function AuthorToday:tryAutoSync()
     if not Storage:read("autosync") then return end
-    connectedOrWait(function()
-        Trapper:wrap(function()
-            local auth_ok = self:prepareSync(false)
-            if not auth_ok then return end
-            local library = self:fetchLibrary()
-            if not library.ok then
-                Trapper:reset()
-                return
-            end
-            local shelves = allowedShelves()
-            local selected = {}
-            for _, work in ipairs(library.works) do
-                local state = work.inLibraryState or "None"
-                if shelves[state] then selected[#selected + 1] = work end
-            end
-            if #selected == 0 then
-                Trapper:reset()
-                return
-            end
-            if not self:prepareSync(true) then return end
-            local stats, failed = self:syncWorksList(selected)
-            Storage:write("library_last_sync", os.time())
+    networkJob(function()
+        local auth_ok = self:prepareSync(false)
+        if not auth_ok then return end
+        local library = self:fetchLibrary()
+        if not library.ok then
             Trapper:reset()
-            if stats.fresh + stats.updated > 0 then
-                UIManager:show(InfoMessage:new{
-                    text = self:buildSyncSummary(stats, failed),
-                    timeout = 6,
-                })
-            end
-        end)
+            return
+        end
+        local selected = self:filterWorksByShelves(library.works)
+        if #selected == 0 then
+            Trapper:reset()
+            return
+        end
+        if not self:prepareSync(true) then return end
+        local stats, failed = self:syncWorksList(selected)
+        Storage:write("library_last_sync", os.time())
+        Trapper:reset()
+        if stats.fresh + stats.updated > 0 then
+            showInfo(self:buildSyncSummary(stats, failed), 6)
+        end
     end)
 end
 
@@ -1918,14 +1752,14 @@ function AuthorToday:syncOneWork(lib_work, stats)
         end
         if cover_url then
             local cover_path = cache_dir .. "/cover.img"
-            local data = readFile(cover_path)
+            local data = Storage:readFile(cover_path)
             local mime = "image/jpeg"
             if mode == "full" or not data then
                 local download = Client:downloadImage(cover_url)
                 if download.ok then
                     data = download.data
                     mime = download.mime or mime
-                    writeFile(cover_path, data)
+                    Storage:writeFile(cover_path, data)
                 end
             end
             if data then cover = { data = data, mime = mime } end
@@ -1934,6 +1768,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
 
     -- какие главы качать: нет в кеше / изменилась дата изменения на сайте /
     -- изменилась длина текста (см. ATUtils.diffChapters)
+    local cache_root = Storage:getCacheDir()
     local cached_ids = Storage:getCachedChapterIds(work_id)
     local cached_meta = Storage:loadWorkMeta(work_id)
     local to_fetch = ATUtils.diffChapters(chapters_remote, cached_ids, mode, cached_meta)
@@ -1943,7 +1778,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
         Trapper:info(T(_("Author.Today: %1 — глава %2/%3"), details.title or work_id, i, #to_fetch))
         local chapter_result = Client:fetchChapter(work_id, chapter.id)
         if chapter_result.ok then
-            writeFile(ATUtils.chapterCachePath(Storage:getCacheDir(), work_id, chapter.id), chapter_result.html)
+            Storage:writeFile(ATUtils.chapterCachePath(cache_root, work_id, chapter.id), chapter_result.html)
             cached_ids[chapter.id] = true
             cached_meta[chapter.id] = {
                 crc32 = ATUtils.crc32(chapter_result.html),
@@ -1962,8 +1797,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
     local cached_any = 0
     for _, chapter in ipairs(chapters_remote) do
         if not (chapter.isAvailable == false or chapter.isDraft == true) then
-            local path = ATUtils.chapterCachePath(Storage:getCacheDir(), work_id, chapter.id)
-            local html = readFile(path)
+            local path = ATUtils.chapterCachePath(cache_root, work_id, chapter.id)
+            local html = Storage:readFile(path)
             if html then
                 cached_any = cached_any + 1
                 chapters_for_fb2[#chapters_for_fb2 + 1] = {
@@ -2026,7 +1861,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
     if prev_entry and prev_entry.path and prev_entry.path ~= path then
         pcall(os.remove, prev_entry.path)
     end
-    local write_ok = writeFile(path, xml)
+    local write_ok = Storage:writeFile(path, xml)
     if not write_ok then
         return false, "Не удалось записать файл " .. file_name
     end
@@ -2068,9 +1903,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
         end
     end
 
-    if #failed_chapters > 0 then
-        return true, nil -- книга скачана частично; ошибки глав не считаем фатальными
-    end
+    -- ошибки отдельных глав не считаем фатальными: книга скачана (возможно, частично)
     return true, nil
 end
 
@@ -2084,73 +1917,65 @@ end
 выполняется один запрос деталей, результат сохраняется в кеш библиотеки.
 ]]
 function AuthorToday:collectGenresFromServer()
-    connectedOrWait(function()
-        Trapper:wrap(function()
-            if not self:prepareSync(false) then return end
-            local lib = self:ensureLibraryState()
-            local cache = Storage:read("library_cache")
-            local works = (cache and type(cache.works) == "table") and cache.works or lib.works
+    networkJob(function()
+        if not self:prepareSync(false) then return end
+        local lib = self:ensureLibraryState()
+        local cache = Storage:read("library_cache")
+        local works = (cache and type(cache.works) == "table") and cache.works or lib.works
 
-            local todo = {}
-            for _, work in ipairs(works) do
-                if not (work.tags and #work.tags > 0) then
-                    todo[#todo + 1] = work
-                end
+        local todo = {}
+        for _, work in ipairs(works) do
+            if not (work.tags and #work.tags > 0) then
+                todo[#todo + 1] = work
             end
-            Trapper:reset()
+        end
+        Trapper:reset()
 
-            if #todo == 0 then
-                UIManager:show(InfoMessage:new{
-                    text = _("Жанры всех книг уже известны."), timeout = 4 })
-                return
-            end
+        if #todo == 0 then
+            showInfo(_("Жанры всех книг уже известны."), 4)
+            return
+        end
 
-            UIManager:show(ConfirmBox:new{
-                text = T(_("Для сбора жанров будет выполнено %1 запросов к сайту (по одному на книгу) — это может занять несколько минут. Запустить?"), #todo),
-                ok_text = _("Собрать"),
-                cancel_text = _("Отмена"),
-                ok_callback = function()
-                    connectedOrWait(function()
-                        Trapper:wrap(function()
-                            if not self:prepareSync(false) then return end
-                            local collected, failed = 0, 0
-                            for index, work in ipairs(todo) do
-                                Trapper:info(T(_("Author.Today: жанры %1/%2 — %3"),
-                                    index, #todo, work.title or tostring(work.id)))
-                                local result = Client:getWorkDetails(tostring(work.id))
-                                if result.ok then
-                                    local details = result.details
-                                    work.tags = details.tags or {}
-                                    -- заодно дополняем данные для сортировок/фильтров
-                                    work.workForm = work.workForm or details.workForm
-                                    work.seriesTitle = work.seriesTitle or details.seriesTitle
-                                    work.seriesOrder = work.seriesOrder or details.seriesOrder
-                                    if work.isFinished == nil then
-                                        work.isFinished = details.isFinished
-                                    end
-                                    work.lastUpdateTime = work.lastUpdateTime
-                                        or details.lastUpdateTime
-                                    collected = collected + 1
-                                else
-                                    failed = failed + 1
-                                end
+        UIManager:show(ConfirmBox:new{
+            text = T(_("Для сбора жанров будет выполнено %1 запросов к сайту (по одному на книгу) — это может занять несколько минут. Запустить?"), #todo),
+            ok_text = _("Собрать"),
+            cancel_text = _("Отмена"),
+            ok_callback = function()
+                networkJob(function()
+                    if not self:prepareSync(false) then return end
+                    local collected, failed = 0, 0
+                    for index, work in ipairs(todo) do
+                        Trapper:info(T(_("Author.Today: жанры %1/%2 — %3"),
+                            index, #todo, work.title or tostring(work.id)))
+                        local result = Client:getWorkDetails(tostring(work.id))
+                        if result.ok then
+                            local details = result.details
+                            work.tags = details.tags or {}
+                            -- заодно дополняем данные для сортировок/фильтров
+                            work.workForm = work.workForm or details.workForm
+                            work.seriesTitle = work.seriesTitle or details.seriesTitle
+                            work.seriesOrder = work.seriesOrder or details.seriesOrder
+                            if work.isFinished == nil then
+                                work.isFinished = details.isFinished
                             end
-                            cache = Storage:read("library_cache")
-                            if cache and type(cache.works) == "table" then
-                                -- work — те же таблицы, что в кеше: сохраняем обновлённый кеш
-                                Storage:write("library_cache", cache)
-                            end
-                            Trapper:reset()
-                            self:refreshMenuSafe()
-                            UIManager:show(InfoMessage:new{
-                                text = T(_("Жанры собраны для %1 книг, ошибок: %2."), collected, failed),
-                                timeout = 5,
-                            })
-                        end)
-                    end)
-                end,
-            })
-        end)
+                            work.lastUpdateTime = work.lastUpdateTime
+                                or details.lastUpdateTime
+                            collected = collected + 1
+                        else
+                            failed = failed + 1
+                        end
+                    end
+                    cache = Storage:read("library_cache")
+                    if cache and type(cache.works) == "table" then
+                        -- work — те же таблицы, что в кеше: сохраняем обновлённый кеш
+                        Storage:write("library_cache", cache)
+                    end
+                    Trapper:reset()
+                    self:refreshMenu()
+                    showInfo(T(_("Жанры собраны для %1 книг, ошибок: %2."), collected, failed), 5)
+                end)
+            end,
+        })
     end)
 end
 

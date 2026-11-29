@@ -20,8 +20,10 @@ userId для расшифровки — из app.init("profileLibrary", …), �
 (request_delay, по умолчанию 0.8 c) — сервис ограничивает частоту обращений.
 ]]
 
-local logger_ok, logger = pcall(require, "logger")
-if not logger_ok then logger = { dbg = function() end, err = function() end } end
+-- Общие KOReader-модули: логгер — из ATUtils (единая заглушка вне KOReader);
+-- socketutil/ffi/util — необязательные, с локальными заглушками.
+local ATUtils = require("ATUtils")
+local logger = ATUtils.logger
 local socketutil_ok, socketutil = pcall(require, "socketutil")
 local ffiutil_ok, ffiutil = pcall(require, "ffi/util")
 if not ffiutil_ok then ffiutil = { sleep = function(s) end } end
@@ -29,7 +31,6 @@ if not ffiutil_ok then ffiutil = { sleep = function(s) end } end
 local https = require("ssl.https")
 local ltn12 = require("ltn12")
 
-local ATUtils = require("ATUtils")
 local ATWebParse = require("ATWebParse")
 local ATImageConv = require("ATImageConv")
 local Storage = require("AuthorTodayStorage")
@@ -90,10 +91,10 @@ local function parseSetCookie(set_cookie_value)
     local cookies, current = {}, nil
     for _, part in ipairs(parts) do
         local name, value = part:match("([^=]+)=?(.*)")
-        name = name and name:match("^%s*(.-)%s*$") or part
+        name = name and ATUtils.trim(name) or part
         if value ~= nil and value ~= "" and not params[name:lower()] then
             if current then cookies[#cookies + 1] = current end
-            current = { name = name, value = value:match("^%s*(.-)%s*$") }
+            current = { name = name, value = ATUtils.trim(value) }
         end
     end
     if current then cookies[#cookies + 1] = current end
@@ -102,6 +103,18 @@ end
 
 local function domainOf(url)
     return url:match("^(https?://[^/]+)")
+end
+
+--[[
+Выполняет запрос с телом-приёмником по умолчанию и возвращает
+{ result, body }: result — ответ performRequest, body — собранная строка.
+Общая обёртка для всех GET/POST-вызовов с текстовым ответом.
+]]
+function AuthorTodayClient:_fetchBody(opts)
+    local sink, sink_table = ltn12.sink.table({})
+    opts.sink = opts.sink or sink
+    local result = self:performRequest(opts)
+    return result, table.concat(sink_table or {})
 end
 
 function AuthorTodayClient:_sleepBeforeRequest()
@@ -200,12 +213,10 @@ function AuthorTodayClient:performRequest(opts, attempt)
 end
 
 function AuthorTodayClient:getJSON(url, headers)
-    local sink, sink_table = ltn12.sink.table({})
-    local result = self:performRequest({ url = url, headers = headers, sink = sink })
+    local result, body = self:_fetchBody({ url = url, headers = headers })
     if not result.ok then
         return { ok = false, status = result.status, error = result.error or ("HTTP " .. tostring(result.status)) }
     end
-    local body = table.concat(sink_table or {})
     local decoded, _, err = ATUtils.json.decode(body)
     if not decoded then
         -- страница с защитой DDoS-Guard приходит как HTML
@@ -230,6 +241,13 @@ function AuthorTodayClient:apiHeaders()
     }
 end
 
+-- Сохраняет данные пользователя после успешного входа (общий шаг для
+-- всех способов входа).
+function AuthorTodayClient:_saveUserInfo(user)
+    Storage:write("user_id", user.id)
+    Storage:write("user_name", user.name)
+end
+
 --[[
 Вход по логину и паролю. code — код из письма при двухфакторной проверке.
 Результат: { ok, user } | { ok = false, need_code = true, twoFactorType } | { ok = false, error }
@@ -240,9 +258,7 @@ function AuthorTodayClient:loginPassword(login, password, code)
     local trusted = Storage:read("trusted_code")
     if trusted and trusted ~= "" then payload.trustedCode = trusted end
 
-    local body = ATUtils.json.encode(payload)
-    local sink, sink_table = ltn12.sink.table({})
-    local request_result = self:performRequest({
+    local request_result, response_body = self:_fetchBody({
         url = self.API .. "/v1/account/login-by-password",
         method = "POST",
         headers = {
@@ -250,13 +266,12 @@ function AuthorTodayClient:loginPassword(login, password, code)
             ["Content-Type"] = "application/json",
             ["Accept"] = "application/json",
         },
-        body = body,
-        sink = sink,
+        body = ATUtils.json.encode(payload),
     })
     if not request_result.ok then
         return { ok = false, error = "Ошибка входа (HTTP " .. tostring(request_result.status) .. ")" }
     end
-    local decoded, _, err = ATUtils.json.decode(table.concat(sink_table or {}))
+    local decoded, _, err = ATUtils.json.decode(response_body)
     if not decoded then
         return { ok = false, error = "Некорректный ответ при входе: " .. tostring(err) }
     end
@@ -273,8 +288,7 @@ function AuthorTodayClient:loginPassword(login, password, code)
 
     local user_result = self:getCurrentUser()
     if user_result.ok then
-        Storage:write("user_id", user_result.user.id)
-        Storage:write("user_name", user_result.user.name)
+        self:_saveUserInfo(user_result.user)
         Storage:write("login", login)
         if password then Storage:write("password", password) end
         return { ok = true, user = user_result.user }
@@ -336,24 +350,21 @@ function AuthorTodayClient:loginWithToken(token)
         Storage:write("api_token", "")
         return { ok = false, error = user_result.error or "Токен не принят сервером" }
     end
-    Storage:write("user_id", user_result.user.id)
-    Storage:write("user_name", user_result.user.name)
+    self:_saveUserInfo(user_result.user)
     return { ok = true, user = user_result.user }
 end
 
 function AuthorTodayClient:refreshToken()
     local token = Storage:read("api_token")
     if not token or token == "" then return { ok = false, error = "Нет токена" } end
-    local sink, sink_table = ltn12.sink.table({})
-    local result = self:performRequest({
+    local result, response_body = self:_fetchBody({
         url = self.API .. "/v1/account/refresh-token",
         method = "POST",
         headers = self:apiHeaders(),
         body = "{}",
-        sink = sink,
     })
     if not result.ok then return { ok = false, error = "Не удалось обновить токен" } end
-    local decoded = ATUtils.json.decode(table.concat(sink_table or {}))
+    local decoded = ATUtils.json.decode(response_body)
     if decoded and decoded.token then
         Storage:write("api_token", decoded.token)
         return { ok = true, token = decoded.token }
@@ -444,16 +455,14 @@ end
 
 -- Главная страница ридера: содержит userId, список глав и метаданные книги.
 function AuthorTodayClient:fetchReaderPage(work_id)
-    local sink, sink_table = ltn12.sink.table({})
-    local result = self:performRequest({
+    local result, html = self:_fetchBody({
         url = string.format("%s/reader/%s", self.WEB, tostring(work_id)),
         headers = { ["Accept"] = "text/html" },
-        sink = sink,
     })
     if not result.ok then
         return { ok = false, error = "Страница книги недоступна (HTTP " .. tostring(result.status) .. ")" }
     end
-    return { ok = true, html = table.concat(sink_table or {}) }
+    return { ok = true, html = html }
 end
 
 -- ------------------------------------------------------------------
@@ -462,18 +471,16 @@ end
 
 -- GET HTML-страницы сайта; куки подставляются из jar автоматически.
 function AuthorTodayClient:fetchWebPage(url)
-    local sink, sink_table = ltn12.sink.table({})
-    local result = self:performRequest({
+    local result, html = self:_fetchBody({
         url = url,
         headers = {
             ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
-        sink = sink,
     })
     if not result.ok then
         return nil, result.error or ("HTTP " .. tostring(result.status))
     end
-    return table.concat(sink_table or {})
+    return html
 end
 
 --[[
@@ -526,8 +533,7 @@ function AuthorTodayClient:checkWebSession()
     end
 
     Storage:write("web_mode", true)
-    Storage:write("user_id", parsed.user_id)
-    Storage:write("user_name", login)
+    self:_saveUserInfo({ id = parsed.user_id, name = login })
     return { ok = true, user = { id = parsed.user_id, name = login } }
 end
 
@@ -541,20 +547,17 @@ end
 function AuthorTodayClient:fetchChapter(work_id, chapter_id, user_id)
     local url = string.format("%s/reader/%s/chapter?id=%s&_=%d",
         self.WEB, tostring(work_id), tostring(chapter_id), os.time() * 1000)
-    local sink, sink_table = ltn12.sink.table({})
-    local result = self:performRequest({
+    local result, body = self:_fetchBody({
         url = url,
         headers = {
             ["Accept"] = "application/json, text/javascript, */*; q=0.01",
             ["X-Requested-With"] = "XMLHttpRequest",
             ["Referer"] = string.format("%s/reader/%s", self.WEB, tostring(work_id)),
         },
-        sink = sink,
     })
     if not result.ok then
         return { ok = false, error = "Глава недоступна (HTTP " .. tostring(result.status) .. ")" }
     end
-    local body = table.concat(sink_table or {})
     local decoded, _, err = ATUtils.json.decode(body)
     if not decoded then
         return { ok = false, error = "Некорректный ответ при скачивании главы: " .. tostring(err) }
@@ -607,24 +610,21 @@ end
 
 --[[
 Библиотека в cookie-режиме: страницы /u/{login}/library?tab=… (вход по кукам),
-полки tab=reading|saved|finished, пагинация по rel="next" (параметр tab в
-ссылке пагинации сайт не сохраняет — дописываем сами). Формат элементов тот
-же, что у мобильного API: { id, title, authorFIO, coverUrl, inLibraryState }.
+полки tab=reading|saved|finished (нижний регистр состояния), пагинация по
+rel="next" (параметр tab в ссылке сайт не сохраняет — дописываем сами).
+Формат элементов тот же, что у мобильного API:
+{ id, title, authorFIO, coverUrl, inLibraryState }.
 ]]
 function AuthorTodayClient:getUserLibraryFromWeb()
-    local web_mode_shelves = {
-        { tab = "reading", state = "Reading" },
-        { tab = "saved", state = "Saved" },
-        { tab = "finished", state = "Finished" },
-    }
     local login = Storage:read("user_name")
     if not login or login == "" then
         return { ok = false, error = "Неизвестен логин (сначала выполните вход по кукам)" }
     end
 
     local works_by_id = {}
-    for _, shelf in ipairs(web_mode_shelves) do
-        local url = string.format("%s/u/%s/library?tab=%s", self.WEB, login, shelf.tab)
+    for _, state in ipairs({ "Reading", "Saved", "Finished" }) do
+        local tab = state:lower()
+        local url = string.format("%s/u/%s/library?tab=%s", self.WEB, login, tab)
         for _ = 1, self.LIBRARY_WEB_MAX_PAGES do
             local html, err = self:fetchWebPage(url)
             if not html then
@@ -640,14 +640,14 @@ function AuthorTodayClient:getUserLibraryFromWeb()
                         title = work.title,
                         authorFIO = work.authors,
                         coverUrl = work.cover_url,
-                        inLibraryState = ATWebParse.shelfFromState(work.state) or shelf.state,
+                        inLibraryState = ATWebParse.shelfFromState(work.state) or state,
                     }
                 end
             end
             if not parsed.next_page then break end
             url = parsed.next_page:sub(1, 1) == "/" and (self.WEB .. parsed.next_page) or parsed.next_page
             if not url:find("tab=", 1, true) then
-                url = url .. (url:find("?", 1, true) and "&" or "?") .. "tab=" .. shelf.tab
+                url = url .. (url:find("?", 1, true) and "&" or "?") .. "tab=" .. tab
             end
         end
     end
@@ -696,17 +696,14 @@ end
 ]]
 function AuthorTodayClient:downloadImage(url)
     url = ATImageConv.adaptImageUrl(url)
-    local sink, sink_table = ltn12.sink.table({})
-    local result = self:performRequest({
+    local result, data = self:_fetchBody({
         url = url,
         headers = { ["Accept"] = ATImageConv.IMAGE_ACCEPT },
-        sink = sink,
         binary = true,
     })
     if not result.ok then
         return { ok = false, error = "Не удалось скачать изображение (HTTP " .. tostring(result.status) .. ")" }
     end
-    local data = table.concat(sink_table or {})
     if #data == 0 then return { ok = false, error = "Изображение пустое" } end
     local prepared = ATImageConv.ensureEmbeddable(data,
         self:mimeFromHeaders(result.headers, url), Storage:getCacheDir())

@@ -18,26 +18,18 @@ ATWebParse.lua — чистые парсеры для входа по cookie-ф�
     не сохраняется — вызывающий код должен дописать его сам).
 
 Функции не выполняют сетевых запросов и тестируются офлайн (tests/run_tests.lua).
+Общие помощники (декодирование сущностей, trim) берутся из ATUtils.
 ]]
 
-local ATJson = require("ATJson")
+local ATUtils = require("ATUtils")
 
-local ATWebParse = { VERSION = "1.0.0" }
+local ATWebParse = { VERSION = "1.1.0" }
 
 local SITE_DOMAIN = "author.today"
 
--- ------------------------------------------------------------------
--- Вспомогательные
-----------------------------------------------------------------
-
-local function decodeEntities(s)
-    if not s then return nil end
-    s = s:gsub("&amp;", "&")
-    s = s:gsub("&lt;", "<"):gsub("&gt;", ">")
-    s = s:gsub("&quot;", '"'):gsub("&apos;", "'"):gsub("&#39;", "'")
-    s = s:gsub("&nbsp;", " ")
-    return s
-end
+-- Декодирование HTML-сущностей — общая функция ATUtils (та же, что в
+-- ATHTMLParser; урезанная локальная копия больше не нужна).
+local decodeEntities = ATUtils.decodeEntities
 
 -- ------------------------------------------------------------------
 -- Cookie-файл
@@ -50,10 +42,10 @@ local function parseNetscapeLine(line)
         fields[#fields + 1] = field
     end
     if #fields < 7 then return nil end
-    local domain, name, value = fields[1], fields[6], fields[7]
+    local domain, name = fields[1], fields[6]
     if not domain or not name or name == "" then return nil end
     if not domain:find(SITE_DOMAIN, 1, true) then return nil end
-    value = value:match("^%s*(.-)%s*$")
+    local value = ATUtils.trim(fields[7])
     if value == "" then return nil end
     return name, value
 end
@@ -68,11 +60,11 @@ function ATWebParse.parseCookieJar(text)
     end
 
     local cookies, count = {}, 0
-    local trimmed = text:match("^%s*(.-)%s*$")
+    local trimmed = ATUtils.trim(text)
 
     if trimmed:sub(1, 1) == "[" then
         -- формат JSON: массив { name, value, domain }
-        local decoded, _, err = ATJson.decode(trimmed)
+        local decoded, _, err = ATUtils.json.decode(trimmed)
         if type(decoded) ~= "table" then
             return { ok = false, error = "Не удалось разобрать JSON: " .. tostring(err) }
         end
@@ -176,9 +168,11 @@ function ATWebParse.parseLibraryPage(html)
             result.works[#result.works + 1] = {
                 id = tonumber(id) or id,
                 state = datawork:match('"state"%s*:%s*"([%w_]+)"'),
-                title = decodeEntities(title) or ("Книга " .. id),
-                authors = decodeEntities(authors) or "",
-                cover_url = decodeEntities(cover),
+                -- decodeEntities(nil) возвращает "": для отсутствующего
+                -- названия подставляем заглушку до декодирования
+                title = title and decodeEntities(title) or ("Книга " .. id),
+                authors = authors and decodeEntities(authors) or "",
+                cover_url = cover and decodeEntities(cover) or nil,
             }
         end
     end

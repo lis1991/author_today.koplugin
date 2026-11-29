@@ -12,13 +12,15 @@ ATHTMLParser.lua — лёгкий парсер HTML-фрагментов для 
   - незакрытые/пересекающиеся теги, void-элементы (br, hr, img), самозакрытие <tag/>;
   - комментарии и <!DOCTYPE> отбрасываются;
   - содержимое script/style/head/svg и т.п. отбрасывается;
-  - HTML-сущности (именованные и числовые) декодируются;
+  - HTML-сущности (именованные и числовые) декодируются (ATUtils.decodeEntities);
   - пробельные текстовые узлы между блоками игнорируются.
 
-Чистая логика без зависимостей от KOReader.
+Чистая логика; общие помощники (UTF-8, сущности) берутся из ATUtils.
 ]]
 
-local ATHTMLParser = { VERSION = "1.0.0" }
+local ATUtils = require("ATUtils")
+
+local ATHTMLParser = { VERSION = "1.1.0" }
 
 local VOID_ELEMENTS = {
     area = true, base = true, br = true, col = true, embed = true, hr = true,
@@ -31,53 +33,9 @@ local SKIP_CONTENT = {
     noscript = true, svg = true,
 }
 
-local NAMED_ENTITIES = {
-    amp = "&", lt = "<", gt = ">", quot = '"', apos = "'",
-    nbsp = "\xC2\xA0", ndash = "\xE2\x80\x93", mdash = "\xE2\x80\x94",
-    hellip = "\xE2\x80\xA6", laquo = "\xC2\xAB", raquo = "\xC2\xBB",
-    ldquo = "\xE2\x80\x9C", rdquo = "\xE2\x80\x9D", lsquo = "\xE2\x80\x98",
-    rsquo = "\xE2\x80\x99", times = "\xC3\x97", middot = "\xC2\xB7",
-    bull = "\xE2\x80\xA2", copy = "\xC2\xA9", reg = "\xC2\xAE",
-    trade = "\xE2\x84\xA2", shy = "\xC2\xAD", zwnj = "",
-    deg = "\xC2\xB0", plusmn = "\xC2\xB1", frac12 = "\xC2\xBD",
-    frac14 = "\xC2\xBC", sup2 = "\xC2\xB2", sup3 = "\xC2\xB3",
-    micro = "\xC2\xB5", sect = "\xC2\xA7", para = "\xC2\xB6",
-}
-
-local function utf8_char(cp)
-    if cp < 0x80 then
-        return string.char(cp)
-    elseif cp < 0x800 then
-        return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
-    elseif cp < 0x10000 then
-        return string.char(0xE0 + math.floor(cp / 0x1000),
-            0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
-    elseif cp <= 0x10FFFF then
-        return string.char(0xF0 + math.floor(cp / 0x40000),
-            0x80 + math.floor(cp / 0x1000) % 0x40,
-            0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
-    end
-    return "\xEF\xBF\xBD"
-end
-
-local function decode_entity(name)
-    if not name or name == "" then return "" end
-    local named = NAMED_ENTITIES[name:lower()]
-    if named then return named end
-    local hex = name:match("^#[xX]([%x]+)$")
-    if hex then return utf8_char(tonumber(hex, 16) or 0xFFFD) end
-    local dec = name:match("^#(%d+)$")
-    if dec then return utf8_char(tonumber(dec) or 0xFFFD) end
-    return "&" .. name .. ";" -- неизвестная сущность — вернуть как есть
-end
-
-function ATHTMLParser.decodeEntities(text)
-    if not text or not text:find("&", 1, true) then return text or "" end
-    return (text:gsub("&([%a#][^%s<>]*%p?)", function(raw)
-        local name = raw:match("^(.-);") or raw
-        return decode_entity(name)
-    end))
-end
+-- Декодирование HTML-сущностей — общая функция ATUtils (используется и
+-- ATWebParse для страниц сайта).
+local decodeEntities = ATUtils.decodeEntities
 
 local function clean_text(text)
     return (text:gsub("[\r\n\t]+", " "))
@@ -112,7 +70,7 @@ local function parseAttributes(raw)
                 pos = pos + len
             end
         end
-        attributes[name:lower()] = ATHTMLParser.decodeEntities(value)
+        attributes[name:lower()] = decodeEntities(value)
     end
     return attributes
 end
@@ -131,7 +89,7 @@ function ATHTMLParser.parse(html)
         if not text or text == "" then return end
         text = clean_text(text)
         if text:match("^%s+$") then return end
-        current().childNodes[#current().childNodes + 1] = ATHTMLParser.decodeEntities(text)
+        current().childNodes[#current().childNodes + 1] = decodeEntities(text)
     end
 
     local i, n = 1, #html

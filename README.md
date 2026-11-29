@@ -42,7 +42,6 @@ koreader/
         ├── ATHTMLParser.lua
         ├── ATImageConv.lua
         ├── ATUtils.lua
-        ├── ATJson.lua
         ├── ATWebParse.lua
         ├── HTML2FB2Lib.lua
         └── tests/
@@ -199,9 +198,9 @@ ATImageConv.lua           Подготовка изображений: не-webp
                           (порт метода AuthorTodayExtractor by Ox90, MIT)
 ATHTMLParser.lua          HTML-фрагмент → дерево узлов для HTML2FB2Lib
 ATUtils.lua               UTF-8, XOR-расшифровка, разбор readerIndex, diff глав
-                          (по датам/crc32), crc32, сортировки и поиск, нижний регистр
+                          (по датам/crc32), JSON-кодек (ATUtils.json), декодирование
+                          HTML-сущностей, crc32, сортировки и поиск, нижний регистр
 ATWebParse.lua            Cookie-файл (Netscape/JSON), карточки библиотеки, userId
-ATJson.lua                Минимальный JSON-кодек (decode/encode, Lua 5.1–5.4)
 HTML2FB2Lib.lua           Lua-порт HTML2FB2Lib.js v0.12.2 by Ox90 (дополнен coverpage)
 tests/                    Тесты и фикстуры (запуск без KOReader)
 ```
