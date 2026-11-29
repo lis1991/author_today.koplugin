@@ -12,7 +12,10 @@ run_tests.lua — простой тестовый раннер плагина au
   - инкрементальный diff глав (включая сверку по дате изменения и crc32);
   - crc32, сортировки и поиск библиотеки, конвертация URL картинок;
   - cookie-файл (Netscape/JSON) и карточки страницы библиотеки;
-  - meta.json кеша глав и миграция старого кеша (Storage).
+  - meta.json кеша глав и миграция старого кеша (Storage);
+  - меню плагина (main.lua на заглушках KOReader): построение всех меню,
+    структура библиотеки «меню → Открыть список → чистый список», поведение
+    закрытия окон (выбор пункта НЕ закрывает плагин — регрессия багов).
 
 Вне KOReader (тесты) Storage работает на заглушке LuaSettings и TMPDIR.
 ]]
@@ -575,6 +578,264 @@ check("meta.json: пустая загрузка без файла", next(Storage
 
 Storage:removeWorkCache(META_WORK)
 check("removeWorkCache: папка удалена", Storage:isDir(cache_dir) == false)
+
+-- ------------------------------------------------------------------
+
+group("Меню плагина (main.lua на заглушках KOReader)")
+
+-- Заглушки KOReader-модулей: только то, что нужно main.lua для построения
+-- меню. Меню-виджет копирует ключевое поведение Menu:onMenuSelect — выбор
+-- пункта без sub_item_table завершается вызовом close_callback (окно
+-- остаётся открытым) — именно это поведение вызвало «выкидывание из плагина».
+package.preload["gettext"] = function()
+    return function(text)
+        if type(text) ~= "string" then return tostring(text) end
+        return text
+    end
+end
+package.preload["ffi/util"] = function()
+    local ffiutil = {}
+    function ffiutil.template(str, ...)
+        local result = tostring(str)
+        for i = 1, select("#", ...) do
+            local value = select(i, ...)
+            -- function-форма: заменяем литерал «%i», не трактуя замену как паттерн
+            result = result:gsub("%%" .. i, function() return tostring(value) end)
+        end
+        return result
+    end
+    function ffiutil.sleep() end
+    return ffiutil
+end
+local stub_uimanager = {
+    _window_stack = {},
+    show = function(self, widget)
+        self._window_stack[#self._window_stack + 1] = widget
+    end,
+    close = function(self, widget)
+        for i = #self._window_stack, 1, -1 do
+            if self._window_stack[i] == widget then table.remove(self._window_stack, i) end
+        end
+    end,
+    scheduleIn = function() end,
+    unschedule = function() end,
+    forceRePaint = function() end,
+    setDirty = function() end,
+    nextTick = function(self, action) action() end,
+    preventStandby = function() end,
+    allowStandby = function() end,
+}
+package.preload["ui/uimanager"] = function() return stub_uimanager end
+package.preload["ui/trapper"] = function()
+    return {
+        wrap = function(_, func) return pcall(func) end,
+        info = function() return true end,
+        reset = function() return true end,
+        clear = function() end,
+        isWrapped = function() return false end,
+    }
+end
+package.preload["device"] = function()
+    return { screen = { getSize = function() return { w = 600, h = 800 } end } }
+end
+package.preload["dispatcher"] = function()
+    return { registerAction = function() end }
+end
+package.preload["ui/event"] = function()
+    return { new = function(_, o) return o or {} end }
+end
+package.preload["ui/network/manager"] = function()
+    return { isConnected = function() return true end,
+        runWhenConnected = function(_, cb) cb() end }
+end
+package.preload["socketutil"] = function()
+    return { set_timeout = function() end, reset_timeout = function() end }
+end
+package.preload["ssl.https"] = function()
+    return { request = function() return nil, "stub: no network", nil end }
+end
+package.preload["ltn12"] = function()
+    local ltn12 = { sink = {}, source = {} }
+    function ltn12.sink.table(t)
+        return function(chunk) if chunk then t[#t + 1] = chunk end end
+    end
+    function ltn12.source.string(s)
+        return function() local chunk = s; s = nil; return chunk end
+    end
+    return ltn12
+end
+package.preload["ui/widget/infomessage"] = function()
+    return { new = function(_, o) return o or {} end }
+end
+package.preload["ui/widget/inputdialog"] = function()
+    local InputDialog = {}
+    function InputDialog:new(o)
+        o = o or {}
+        function o:getInputText() return "" end
+        function o:onShowKeyboard() end
+        return o
+    end
+    return InputDialog
+end
+package.preload["ui/widget/confirmbox"] = function()
+    local ConfirmBox = {}
+    function ConfirmBox:new(o)
+        o = o or {}
+        stub_uimanager:show(o)
+        return o
+    end
+    return ConfirmBox
+end
+package.preload["ui/widget/menu"] = function()
+    local Menu = {}
+    function Menu:new(o)
+        o = o or {}
+        setmetatable(o, { __index = Menu })
+        return o
+    end
+    function Menu:selectItem(item)
+        if item.callback then item.callback() end
+        if item.sub_item_table == nil and self.close_callback then
+            self.close_callback()
+        end
+    end
+    return Menu
+end
+package.preload["ui/widget/container/widgetcontainer"] = function()
+    local WidgetContainer = {}
+    function WidgetContainer:extend(o)
+        o = o or {}
+        setmetatable(o, { __index = self })
+        return o
+    end
+    function WidgetContainer:new(o)
+        o = o or {}
+        setmetatable(o, { __index = self })
+        return o
+    end
+    return WidgetContainer
+end
+package.preload["ui/widget/container/centercontainer"] = function()
+    return { new = function(_, o) return o or {} end }
+end
+
+local AuthorToday = require("main")
+local plugin = setmetatable({}, { __index = AuthorToday })
+
+-- Регрессия «Ошибка построения меню»: все построители возвращают таблицы
+-- (падение давал вызов gettext-«_» в теле цикла «for _, …»).
+local menu_builds = {
+    { "buildMainMenuItems", function() return plugin:buildMainMenuItems() end },
+    { "buildSettingsItems", function() return plugin:buildSettingsItems() end },
+    { "buildAccountItems", function() return plugin:buildAccountItems() end },
+    { "buildLibraryItems", function() return plugin:buildLibraryItems() end },
+    { "buildLibraryListItems", function() return plugin:buildLibraryListItems() end },
+    { "buildDownloadedItems", function() return plugin:buildDownloadedItems() end },
+    { "buildFormFilterItems", function() return plugin:buildFormFilterItems() end },
+    { "buildGenreFilterItems", function() return plugin:buildGenreFilterItems() end },
+    { "buildStatusFilterItems", function() return plugin:buildStatusFilterItems() end },
+}
+for _, build in ipairs(menu_builds) do
+    local ok, built = pcall(build[2])
+    check("меню строится: " .. build[1], ok and type(built) == "table", tostring(built))
+end
+
+-- Регрессия «Меню \"синхронизировать полки с сайта\" убрать».
+local root_items = plugin:buildMainMenuItems()
+local root_text = {}
+for _, item in ipairs(root_items) do root_text[#root_text + 1] = tostring(item.text) end
+root_text = table.concat(root_text, "\n")
+check("в корневом меню нет «Синхронизировать полки с сайта»",
+    root_text:find("полки с сайта", 1, true) == nil)
+check("в корневом меню есть «Моя библиотека»",
+    root_text:find("Моя библиотека", 1, true) ~= nil)
+check("в корневом меню есть «Настройки»",
+    root_text:find("Настройки", 1, true) ~= nil)
+
+-- Новое меню библиотеки: вид без списка книг, «Открыть список» внизу.
+local lib_menu = plugin:buildLibraryItems()
+local lib_text = {}
+for _, item in ipairs(lib_menu) do lib_text[#lib_text + 1] = tostring(item.text) end
+lib_text = table.concat(lib_text, "\n")
+check("меню библиотеки заканчивается «Открыть список»",
+    tostring(lib_menu[#lib_menu].text):find("Открыть список", 1, true) ~= nil)
+local has_book_row = false
+for _, item in ipairs(lib_menu) do
+    local text = tostring(item.text)
+    if text:find("[   ] ", 1, true) or text:find("[v] ", 1, true) then has_book_row = true end
+end
+check("в меню библиотеки нет строк книг", not has_book_row)
+check("полки в меню библиотеки (строки-радио)", lib_text:find("«Читаю»", 1, true) ~= nil)
+check("сортировки в меню библиотеки (строки-радио)",
+    lib_text:find("по дате обновления автором", 1, true) ~= nil)
+
+-- Чистый список книг: сводка + строки книг (по кешу библиотеки).
+Storage:write("library_cache", { works = {
+    { id = 101, title = "Книга один", authorFIO = "Автор",
+      inLibraryState = "Reading", lastUpdateTime = "2025-06-01T10:00:00Z" },
+    { id = 102, title = "Книга два", authorFIO = "Автор", inLibraryState = "Saved" },
+}, cached_at = os.time() })
+Storage:write("selected_works", { ["101"] = true })
+plugin._lib = nil -- состояние браузера перечитывает кеш библиотеки
+local list_items = plugin:buildLibraryListItems()
+local book_rows = 0
+for _, item in ipairs(list_items) do
+    local text = tostring(item.text)
+    if text:find("[   ] ", 1, true) or text:find("[v] ", 1, true) then book_rows = book_rows + 1 end
+end
+check("список: две строки книг", book_rows == 2, tostring(book_rows))
+check("список: первая строка — сводка «Показано»",
+    tostring(list_items[1].text):find("Показано", 1, true) ~= nil)
+check("список: отмеченная книга помечена [v]",
+    tostring(list_items[2].text):find("[v] ", 1, true) ~= nil,
+    tostring(list_items[2].text))
+
+-- Регрессия «Синхронизация выкидывает из плагина»: выбор пункта оставляет
+-- меню открытым, настоящее закрытие окна (✕/свайп/тап мимо) разбирает стек.
+plugin:showMainMenu()
+local rendered_root = plugin._menu_container and plugin._menu_container[1] or nil
+check("главное меню отрисовано", rendered_root ~= nil)
+if rendered_root then
+    local chosen
+    for _, item in ipairs(rendered_root.item_table) do
+        if tostring(item.text):find("Синхронизировать отмеченные") then chosen = item end
+    end
+    rendered_root:selectItem(chosen)
+    check("меню не закрывается после выбора пункта",
+        plugin._menu_stack ~= nil and #plugin._menu_stack == 1)
+    rendered_root.close_callback()
+    check("настоящее закрытие окна разбирает стек меню", plugin._menu_stack == nil)
+end
+
+-- Навигация: «Моя библиотека» открывает меню вида; выбор полки-радио
+-- перерисовывает меню, не закрывая его и не возвращая назад.
+plugin._lib = nil
+plugin:showMainMenu()
+rendered_root = plugin._menu_container[1]
+local lib_entry
+for _, item in ipairs(rendered_root.item_table) do
+    if tostring(item.text):find("Моя библиотека") then lib_entry = item end
+end
+rendered_root:selectItem(lib_entry)
+check("меню библиотеки открыто уровнем выше", plugin._menu_stack ~= nil
+    and #plugin._menu_stack == 2)
+local saved_row
+for _, item in ipairs(plugin._menu_container[1].item_table) do
+    if tostring(item.text):find("«Сохранённые»") then saved_row = item end
+end
+if saved_row then
+    saved_row.callback()
+    check("выбор полки сохраняет меню библиотеки", plugin._menu_stack ~= nil
+        and #plugin._menu_stack == 2)
+    check("полка «Сохранённые» выбрана", plugin._lib and plugin._lib.filter == "Saved")
+else
+    check("строка-радио «Сохранённые» найдена в меню библиотеки", false)
+end
+plugin:closeMenu()
+
+-- уборка за разделом
+Storage:write("library_cache", nil)
+Storage:write("selected_works", nil)
 
 -- ------------------------------------------------------------------
 
