@@ -9,8 +9,12 @@ run_tests.lua — простой тестовый раннер плагина au
   - расшифровка главы против эталона, снятого с author.today (tests/fixtures);
   - разбор страницы /reader/{id} (app.init readerIndex);
   - парсер HTML и сборка FB2 (сохранение текста внутри <span>, обложка, картинки);
-  - инкрементальный diff глав;
-  - cookie-файл (Netscape/JSON) и карточки страницы библиотеки.
+  - инкрементальный diff глав (включая сверку по дате изменения и crc32);
+  - crc32, сортировки и поиск библиотеки, конвертация URL картинок;
+  - cookie-файл (Netscape/JSON) и карточки страницы библиотеки;
+  - meta.json кеша глав и миграция старого кеша (Storage).
+
+Вне KOReader (тесты) Storage работает на заглушке LuaSettings и TMPDIR.
 ]]
 
 local function setup_package_path()
@@ -22,9 +26,80 @@ end
 
 setup_package_path()
 
+-- Заглушка LuaSettings: вне KOReader хранит настройки в памяти.
+package.preload["luasettings"] = function()
+    local LuaSettings = {}
+    local last = nil
+    function LuaSettings:open(path)
+        if not last then
+            local data = {}
+            last = {
+                readSetting = function(_, key) return data[key] end,
+                saveSetting = function(_, key, value) data[key] = value end,
+                flush = function() end,
+            }
+        end
+        return last
+    end
+    return LuaSettings
+end
+
+-- Заглушка libkoreader-lfs: через shell (io.popen в тестовом Lua недоступен).
+-- Повторяет контракт lfs: dir возвращает итератор, attributes(path, "mode").
+package.preload["libs/libkoreader-lfs"] = function()
+    local function esc(path)
+        return tostring(path):gsub("'", "'\\''")
+    end
+
+    -- выполняет команду и возвращает строки stdout (через временный файл)
+    local function shell_lines(cmd)
+        local marker = os.tmpname()
+        os.execute(cmd .. " > '" .. esc(marker) .. "' 2>/dev/null")
+        local lines = {}
+        local file = io.open(marker, "r")
+        if file then
+            for line in file:lines() do
+                lines[#lines + 1] = line
+            end
+            file:close()
+        end
+        os.remove(marker)
+        return lines
+    end
+
+    local lfs = {}
+    function lfs.attributes(path, kind)
+        local lines = shell_lines("if [ -d '" .. esc(path) .. "' ]; then echo directory;"
+            .. " elif [ -f '" .. esc(path) .. "' ]; then echo file; fi")
+        if kind == "mode" then
+            return lines[1] ~= "" and lines[1] or nil
+        end
+        return nil
+    end
+    function lfs.dir(path)
+        local entries = shell_lines("ls -1A '" .. esc(path) .. "'")
+        local index = 0
+        return function()
+            index = index + 1
+            return entries[index]
+        end
+    end
+    function lfs.mkdir(path)
+        os.execute("mkdir '" .. esc(path) .. "' 2>/dev/null")
+        return true
+    end
+    function lfs.rmdir(path)
+        os.execute("rmdir '" .. esc(path) .. "' 2>/dev/null")
+        return true
+    end
+    return lfs
+end
+
 local ATUtils = require("ATUtils")
 local ATHTMLParser = require("ATHTMLParser")
 local ATWebParse = require("ATWebParse")
+local ATImageConv = require("ATImageConv")
+local Storage = require("AuthorTodayStorage")
 local FB2Builder = require("AuthorTodayFB2")
 
 local passed, failed = 0, 0
@@ -237,6 +312,111 @@ check("full: refetch all available", #to_fetch_full == 2)
 local empty = select(1, ATUtils.diffChapters(remote, { ["1"] = true, ["4"] = true }, "incremental"))
 check("incremental: nothing new", #empty == 0)
 
+group("Diff глав: сверка изменений по meta.json")
+
+-- глава уже в кеше, дата изменения на сайте не менялась — не перекачивается
+local meta = { ["1"] = { update_time = "2025-01-01T10:00:00Z", text_length = 100 } }
+local remote_changed = {
+    { id = 1, title = "г1", lastModificationTime = "2025-01-01T10:00:00Z", textLength = 100 },
+}
+local unchanged = select(1, ATUtils.diffChapters(remote_changed, { ["1"] = true }, "incremental", meta))
+check("unchanged chapter not refetched", #unchanged == 0, tostring(#unchanged))
+
+-- автор переписал главу (изменилась дата) — перекачивается
+meta["1"].update_time = "2025-01-01T10:00:00Z"
+remote_changed[1].lastModificationTime = "2025-02-02T11:30:00Z"
+local rewritten = select(1, ATUtils.diffChapters(remote_changed, { ["1"] = true }, "incremental", meta))
+check("changed update_time refetched", #rewritten == 1 and rewritten[1].id == "1")
+
+-- изменилась длина текста (даты нет — cookie-режим) — перекачивается
+meta["1"].update_time = nil
+remote_changed[1].lastModificationTime = nil
+remote_changed[1].textLength = 250
+local reweighted = select(1, ATUtils.diffChapters(remote_changed, { ["1"] = true }, "incremental", meta))
+check("changed textLength refetched", #reweighted == 1)
+
+-- без meta.json (старая установка) глава считается неизменной
+local no_meta = select(1, ATUtils.diffChapters(remote_changed, { ["1"] = true }, "incremental", nil))
+check("no meta: chapter kept", #no_meta == 0)
+
+group("CRC32")
+
+check("crc32 empty", ATUtils.crc32("") == 0, tostring(ATUtils.crc32("")))
+check("crc32 vector 123456789", ATUtils.crc32("123456789") == 3421780262,
+    tostring(ATUtils.crc32("123456789")))
+check("crc32 vector test", ATUtils.crc32("test") == 3632233996,
+    tostring(ATUtils.crc32("test")))
+check("crc32 chapter fixture", ATUtils.crc32(expected_html) == 1038274754,
+    tostring(ATUtils.crc32(expected_html)))
+
+group("Нижний регистр с кириллицей")
+
+check("lower cyrillic", ATUtils.lower("Мир-ПОСТ Ёжик") == "мир-пост ёжик",
+    ATUtils.lower("Мир-ПОСТ Ёжик"))
+check("lower ascii", ATUtils.lower("AbC") == "abc")
+
+group("Сортировки библиотеки")
+
+local function ids_of(works, key)
+    local out = {}
+    for _, w in ipairs(ATUtils.sortWorks(works, key)) do out[#out + 1] = tostring(w.id) end
+    return table.concat(out, ",")
+end
+
+local lib_works = {
+    { id = 1, title = "Бета", authorFIO = "Аа", lastReadTime = "2024-01-01",
+      seriesTitle = "Цикл Б", seriesOrder = 2, addedToLibraryTime = "2023-01-01" },
+    { id = 2, title = "Альфа", authorFIO = "Бб", lastReadTime = "2025-01-01",
+      addedToLibraryTime = "2024-01-01", lastUpdateTime = "2025-06-01" },
+    { id = 3, title = "Гамма", authorFIO = "Аа" },
+    { id = 4, title = "Дельта", authorFIO = "Вв", addedToLibraryTime = "2022-05-05",
+      lastUpdateTime = "2025-02-02", seriesTitle = "Цикл А", seriesOrder = 1 },
+}
+check("sort last_read: свежепрочитанные сверху, без даты в конец",
+    ids_of(lib_works, "last_read") == "2,1,3,4", ids_of(lib_works, "last_read"))
+check("sort updated: свежие обновления сверху, без даты в конец",
+    ids_of(lib_works, "updated") == "2,4,1,3", ids_of(lib_works, "updated"))
+check("sort added: свежедобавленные сверху", ids_of(lib_works, "added") == "2,1,4,3",
+    ids_of(lib_works, "added"))
+check("sort title", ids_of(lib_works, "title") == "2,1,3,4", ids_of(lib_works, "title"))
+check("sort author: по автору, затем названию", ids_of(lib_works, "author") == "1,3,2,4",
+    ids_of(lib_works, "author"))
+check("sort series: по циклу и порядку, без цикла в конец", ids_of(lib_works, "series") == "4,1,2,3",
+    ids_of(lib_works, "series"))
+check("sortWorks не меняет исходный список", lib_works[1].id == 1)
+
+group("Единый поиск")
+
+local q = ATUtils.lower("пост")
+check("search: по названию", ATUtils.workMatchesQuery({ title = "Мир-Пост" }, q))
+check("search: по автору", ATUtils.workMatchesQuery({ authorFIO = "Постников" }, q))
+check("search: по циклу", ATUtils.workMatchesQuery({ seriesTitle = "ПОСТ-Скриптум" }, q))
+check("search: соавтор", ATUtils.workMatchesQuery({ coAuthorFIO = "Пост" }, q))
+check("search: промах", not ATUtils.workMatchesQuery({ title = "Книга" }, q))
+check("search: nil-название не ломает перебор",
+    ATUtils.workMatchesQuery({ title = nil, authorFIO = "Постников" }, q))
+check("search: пустой запрос — всё проходит", ATUtils.workMatchesQuery({ title = "Книга" }, nil))
+
+group("Конвертация изображений (порт AuthorTodayExtractor)")
+
+check("adaptImageUrl: путь .webp → format=jpeg",
+    ATImageConv.adaptImageUrl("https://cm.author.today/a/b.webp")
+        == "https://cm.author.today/a/b.webp?format=jpeg",
+    tostring(ATImageConv.adaptImageUrl("https://cm.author.today/a/b.webp")))
+check("adaptImageUrl: format=webp вырезается, остальные параметры сохраняются",
+    ATImageConv.adaptImageUrl("https://cm.author.today/a.jpg?width=100&format=webp&height=200")
+        == "https://cm.author.today/a.jpg?width=100&height=200",
+    tostring(ATImageConv.adaptImageUrl("https://cm.author.today/a.jpg?width=100&format=webp&height=200")))
+check("adaptImageUrl: чистый URL не меняется",
+    ATImageConv.adaptImageUrl("https://cm.author.today/a.jpg?width=100")
+        == "https://cm.author.today/a.jpg?width=100")
+check("sniffMime: jpeg", ATImageConv.sniffMime("\255\216\255\224\0\16\0\0\0\0\0\0") == "image/jpeg")
+check("sniffMime: png", ATImageConv.sniffMime("\137PNG\13\10\26\10\0\0\0\0") == "image/png")
+check("sniffMime: webp", ATImageConv.sniffMime("RIFF\0\0\0\0WEBPVP8 ") == "image/webp")
+check("sniffMime: gif", ATImageConv.sniffMime("GIF89a\0\0\0\0\0\0") == "image/gif")
+check("sniffMime: unknown", ATImageConv.sniffMime("\0\0\0\0\0\0\0\0\0\0\0\0") == nil)
+check("isWebp", ATImageConv.isWebp("RIFF\0\0\0\0WEBPVP8 ") and not ATImageConv.isWebp("\255\216\255\224"))
+
 group("Прочее")
 
 check("safeFilename", ATUtils.safeFilename('Книга: "Т" *1* ?') == "Книга_ _Т_ _1_ _")
@@ -352,6 +532,49 @@ check("shelfFromState reading", ATWebParse.shelfFromState("reading") == "Reading
 check("shelfFromState saved", ATWebParse.shelfFromState("saved") == "Saved")
 check("shelfFromState finished", ATWebParse.shelfFromState("finished") == "Finished")
 check("shelfFromState unknown", ATWebParse.shelfFromState("any") == nil)
+
+group("Кеш: meta.json и миграция (Storage)")
+
+local META_WORK = "test_meta_work"
+local download_dir = Storage:getDownloadFolder()
+local cache_dir = Storage:getWorkCacheDir(META_WORK)
+
+-- чистим остатки прошлых прогонов
+Storage:removeWorkCache(META_WORK)
+Storage:_ensureDir(download_dir .. "/" .. META_WORK)
+Storage:_writeFile(download_dir .. "/" .. META_WORK .. "/111.html", "<p>старая глава</p>")
+Storage:_writeFile(download_dir .. "/" .. META_WORK .. "/cover.img", "COVERBYTES")
+
+local migrated = Storage:migrateWorkCache(META_WORK)
+check("migration: файлы перенесены", migrated == true)
+check("migration: глава в новой папке",
+    Storage:_readFile(cache_dir .. "/111.html") == "<p>старая глава</p>")
+check("migration: обложка в новой папке",
+    Storage:_readFile(cache_dir .. "/cover.img") == "COVERBYTES")
+check("migration: meta.json построен с crc32",
+    Storage:loadWorkMeta(META_WORK)["111"]
+        and Storage:loadWorkMeta(META_WORK)["111"].crc32 == ATUtils.crc32("<p>старая глава</p>"))
+check("migration: старая папка удалена",
+    Storage:_isDir(download_dir .. "/" .. META_WORK) == false)
+
+-- перезапись meta.json полными метаданными
+local work_meta = {
+    ["111"] = { crc32 = ATUtils.crc32("<p>старая глава</p>"), update_time = "2025-01-01T10:00:00Z",
+        text_length = 16, title = "Глава 1" },
+    ["222"] = { crc32 = 1, update_time = nil, text_length = 5, title = "Глава 2" },
+}
+Storage:saveWorkMeta(META_WORK, work_meta)
+local loaded_meta = Storage:loadWorkMeta(META_WORK)
+check("meta.json: roundtrip crc32/даты/длины",
+    loaded_meta["111"].crc32 == ATUtils.crc32("<p>старая глава</p>")
+        and loaded_meta["111"].update_time == "2025-01-01T10:00:00Z"
+        and loaded_meta["111"].text_length == 16
+        and loaded_meta["222"].title == "Глава 2",
+    tostring(loaded_meta["111"].update_time))
+check("meta.json: пустая загрузка без файла", next(Storage:loadWorkMeta("no_such_work")) == nil)
+
+Storage:removeWorkCache(META_WORK)
+check("removeWorkCache: папка удалена", Storage:_isDir(cache_dir) == false)
 
 -- ------------------------------------------------------------------
 
