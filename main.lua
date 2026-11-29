@@ -3,16 +3,26 @@ main.lua — точка входа KOReader-плагина author_today.koplugin
 
 Возможности (по образцу AO3Downloader.koplugin):
   - меню «Author.Today» в главном меню KOReader;
-  - «Моя библиотека»: список книг аккаунта без скачивания, фильтры по полкам,
-    сортировка, отметки книг для синхронизации, скачивание/обновление
-    отдельной книги прямо из списка;
+  - «Моя библиотека»: список книг аккаунта без скачивания; сортировка
+    (по последним прочитанным, дате обновления автором, дате добавления,
+    названию, автору, циклу); фильтры (полка, форма, жанр, завершённость);
+    единый поиск по названию/автору/циклу; отметки книг для синхронизации;
+    скачивание/обновление отдельной книги прямо из списка;
   - синхронизация: отмеченных книг или полок с сайта — всегда с подтверждением
     и показом количества книг, «молча» ничего не скачивается;
-  - инкрементальные обновления: качаются только новые главы, FB2 пересобирается
-    из кеша;
+  - инкрементальные обновления: качаются только новые и изменённые главы
+    (сравнение даты изменения главы и crc32 из кеша), FB2 пересобирается
+    из кеша; HTML глав и обложки хранятся во временной папке кеша
+    ({data}/cache/author_today), метаданные глав — meta.json (crc32 + дата
+    изменения), готовый FB2 — в обычной папке загрузки;
+  - изображения готовятся к встраиванию методом AuthorTodayExtractor
+    (Ox90, MIT): у CDN запрашивается не-webp формат, скачанный webp
+    перекодируется в PNG (порт FB2Image.convert);
   - per-book настройки (режим обновления, обложка, картинки) поверх глобальных;
   - список скачанных книг с действиями: открыть, обновить, настройки, удалить;
   - скачивание книги по URL/ID вне библиотеки (с подробной диагностикой ошибок);
+  - плагин не «выбрасывает» пользователя: открытие книги в ридере всегда
+    спрашивает «Операция потребует выхода из плагина — выполнить?»;
   - автосинхронизация при старте KOReader при наличии сети;
   - вход по логину+паролю (с 2FA), Bearer-токену (access_token извлекается
     автоматически — можно вставлять значение целиком) или cookie-файлу.
@@ -97,25 +107,6 @@ local function readFile(path)
     return data
 end
 
-local function removeDirRecursively(path)
-    local lfs_ok, lfs = pcall(require, "libs/libkoreader-lfs")
-    if not lfs_ok then return end
-    local ok, entries = pcall(lfs.dir, path)
-    if not ok then return end
-    for _, entry in ipairs(entries or {}) do
-        if entry ~= "." and entry ~= ".." then
-            local full = path .. "/" .. entry
-            local mode = lfs.attributes(full, "mode")
-            if mode == "directory" then
-                removeDirRecursively(full)
-            else
-                os.remove(full)
-            end
-        end
-    end
-    pcall(lfs.rmdir, path)
-end
-
 -- ------------------------------------------------------------------
 -- Общие помощники
 -- ------------------------------------------------------------------
@@ -145,22 +136,66 @@ local function shelfShortLabel(state)
     return nil
 end
 
--- Возвращает копию списка works, отсортированную по ключу sort_key
--- ("author" | "title"); исходный список не меняется.
-local function sortWorks(works, sort_key)
-    local shown = {}
-    for _, work in ipairs(works) do shown[#shown + 1] = work end
-    if sort_key == "title" then
-        table.sort(shown, function(a, b)
-            return (a.title or "") < (b.title or "")
-        end)
-    else
-        table.sort(shown, function(a, b)
-            return ((a.authorFIO or "") .. (a.title or ""))
-                < ((b.authorFIO or "") .. (b.title or ""))
-        end)
+-- Форма произведения (workForm мобильного API, см. WorkForm Author.Today).
+local WORK_FORM_LABELS = {
+    Novel = _("Роман"),
+    Story = _("Рассказ"),
+    StoryBook = _("Сборник"),
+    Poetry = _("Стихи"),
+    Translation = _("Перевод"),
+    Tale = _("Повесть"),
+    Any = _("Любая форма"),
+}
+
+local function workFormLabel(value)
+    return value and WORK_FORM_LABELS[value] or value
+end
+
+local SORT_LABELS = {
+    last_read = _("по последним прочитанным"),
+    updated = _("по дате обновления автором"),
+    added = _("по дате добавления в библиотеку"),
+    title = _("по названию"),
+    author = _("по автору"),
+    series = _("по циклу"),
+}
+
+local SORT_KEYS = { "last_read", "updated", "added", "title", "author", "series" }
+
+local STATUS_LABELS = {
+    finished = _("Завершённые"),
+    ongoing = _("Онгоинг"),
+}
+
+-- «2025-03-01T12:34:56» → «01.03.2025»; nil, если распознать не удалось.
+local function formatIsoDate(value)
+    local date = value and tostring(value):match("^(%d%d%d%d%-%d%d%-%d%d)") or nil
+    if not date then return nil end
+    local year, month, day = date:match("^(%d%d%d%d)-(%d%d)-(%d%d)$")
+    return day .. "." .. month .. "." .. year
+end
+
+-- Обогащает работу библиотеки данными манифеста (для скачанных книг плагин
+-- знает форму/жанры/цикл/завершённость — они приходят с /work/{id}/details
+-- при скачивании и нужны фильтрам даже в cookie-режиме). Возвращает копию,
+-- кеш библиотеки не меняет.
+local function enrichWork(work)
+    local view = {}
+    for key, value in pairs(work) do view[key] = value end
+    local manifest = Storage:getWork(tostring(work.id))
+    if manifest then
+        view.seriesTitle = view.seriesTitle or manifest.series_title
+        view.seriesOrder = view.seriesOrder or (manifest.series_order and manifest.series_order + 1)
+        view.workForm = view.workForm or manifest.work_form
+        if view.isFinished == nil and manifest.is_finished ~= nil then
+            view.isFinished = manifest.is_finished
+        end
+        view.lastUpdateTime = view.lastUpdateTime or manifest.last_update_time
+        if manifest.tags and #manifest.tags > 0 then
+            view.tags = manifest.tags
+        end
     end
-    return shown
+    return view
 end
 
 -- Полки, разрешённые для синхронизации (настройки пользователя)
@@ -696,8 +731,12 @@ function AuthorToday:ensureLibraryState()
         local cache = Storage:read("library_cache")
         self._lib = {
             works = (cache and type(cache.works) == "table") and cache.works or {},
-            filter = "all",
-            sort = "author",
+            filter = "all",         -- полка: all | Reading | Saved | Finished
+            sort = "last_read",     -- см. SORT_KEYS
+            filter_form = nil,      -- workForm (nil = все формы)
+            filter_genre = nil,     -- жанр/тег (nil = все жанры)
+            filter_status = nil,    -- finished | ongoing (nil = все)
+            query = nil,            -- единый поиск по названию/автору/циклу
         }
     end
     return self._lib
@@ -723,18 +762,207 @@ function AuthorToday:buildFilterItems()
     return sub
 end
 
+function AuthorToday:buildSortItems()
+    local lib = self:ensureLibraryState()
+    local sub = {}
+    for _, key in ipairs(SORT_KEYS) do
+        sub[#sub + 1] = {
+            text = (lib.sort == key and "●  " or "     ") .. SORT_LABELS[key],
+            callback = function()
+                lib.sort = key
+                self:popMenu()
+            end,
+        }
+    end
+    return sub
+end
+
+-- Список доступных форм произведения по кешу библиотеки (+ данные манифеста).
+function AuthorToday:availableWorkForms()
+    local lib = self:ensureLibraryState()
+    local forms, seen = {}, {}
+    for _, work in ipairs(lib.works) do
+        local form = enrichWork(work).workForm
+        if form and form ~= "" and form ~= "Any" and not seen[form] then
+            seen[form] = true
+            forms[#forms + 1] = form
+        end
+    end
+    table.sort(forms, function(a, b)
+        return (workFormLabel(a) or "") < (workFormLabel(b) or "")
+    end)
+    return forms
+end
+
+function AuthorToday:buildFormFilterItems()
+    local lib = self:ensureLibraryState()
+    local sub = {
+        {
+            text = (lib.filter_form == nil and "●  " or "     ") .. _("Все формы"),
+            callback = function()
+                lib.filter_form = nil
+                self:popMenu()
+            end,
+        },
+    }
+    local forms = self:availableWorkForms()
+    if #forms == 0 then
+        sub[#sub + 1] = {
+            text = _("Формы появятся после обновления списка и скачивания книг (поле workForm приходит с деталями книги)."),
+            callback = function() end,
+        }
+    end
+    for _, form in ipairs(forms) do
+        sub[#sub + 1] = {
+            text = (lib.filter_form == form and "●  " or "     ") .. tostring(workFormLabel(form) or form),
+            callback = function()
+                lib.filter_form = form
+                self:popMenu()
+            end,
+        }
+    end
+    return sub
+end
+
+-- Список жанров: теги из кеша библиотеки (+ теги скачанных книг из манифеста).
+function AuthorToday:availableGenres()
+    local lib = self:ensureLibraryState()
+    local genres, seen = {}, {}
+    for _, work in ipairs(lib.works) do
+        local tags = enrichWork(work).tags or {}
+        for _, tag in ipairs(tags) do
+            if tag and tag ~= "" and not seen[tag] then
+                seen[tag] = true
+                genres[#genres + 1] = tag
+            end
+        end
+    end
+    table.sort(genres, function(a, b) return ATUtils.lower(a) < ATUtils.lower(b) end)
+    return genres
+end
+
+function AuthorToday:buildGenreFilterItems()
+    local lib = self:ensureLibraryState()
+    local sub = {
+        {
+            text = (lib.filter_genre == nil and "●  " or "     ") .. _("Все жанры"),
+            callback = function()
+                lib.filter_genre = nil
+                self:popMenu()
+            end,
+        },
+        {
+            text = (lib.filter_genre == "" and "●  " or "     ") .. _("Без жанра"),
+            callback = function()
+                lib.filter_genre = ""
+                self:popMenu()
+            end,
+        },
+    }
+    local genres = self:availableGenres()
+    if #genres == 0 then
+        sub[#sub + 1] = {
+            text = _("Жанры появятся после скачивания книг (теги приходят с деталями книги)."),
+            callback = function() end,
+        }
+    end
+    for _, genre in ipairs(genres) do
+        sub[#sub + 1] = {
+            text = (lib.filter_genre == genre and "●  " or "     ") .. genre,
+            callback = function()
+                lib.filter_genre = genre
+                self:popMenu()
+            end,
+        }
+    end
+    if not Storage:read("web_mode") and #lib.works > 0 then
+        sub[#sub + 1] = {
+            text = _("Собрать жанры всех книг с сервера"),
+            callback = function()
+                self:collectGenresFromServer()
+            end,
+        }
+    end
+    return sub
+end
+
+function AuthorToday:buildStatusFilterItems()
+    local lib = self:ensureLibraryState()
+    local sub = {
+        {
+            text = (lib.filter_status == nil and "●  " or "     ") .. _("Все"),
+            callback = function()
+                lib.filter_status = nil
+                self:popMenu()
+            end,
+        },
+    }
+    for _, key in ipairs({ "finished", "ongoing" }) do
+        sub[#sub + 1] = {
+            text = (lib.filter_status == key and "●  " or "     ") .. STATUS_LABELS[key],
+            callback = function()
+                lib.filter_status = key
+                self:popMenu()
+            end,
+        }
+    end
+    return sub
+end
+
+-- Единый поиск: название, автор, цикл.
+function AuthorToday:editLibrarySearch()
+    local lib = self:ensureLibraryState()
+    showInputDialog(_("Поиск по библиотеке"),
+        lib.query or "",
+        "фрагмент названия, имени автора или цикла", nil, function(value)
+        value = ATUtils.trim(value or "")
+        lib.query = value ~= "" and ATUtils.lower(value) or nil
+        self:refreshMenuSafe()
+    end)
+end
+
+-- Список работ, прошедших все фильтры и поиск (обогащённые копии).
+function AuthorToday:filteredLibraryWorks()
+    local lib = self:ensureLibraryState()
+    local shown = {}
+    for _, work in ipairs(lib.works) do
+        if lib.filter == "all" or (work.inLibraryState or "") == lib.filter then
+            local view = enrichWork(work)
+            local tags = view.tags or {}
+            local has_tags = #tags > 0
+            local status_ok = true
+            if lib.filter_status == "finished" then
+                status_ok = view.isFinished == true
+            elseif lib.filter_status == "ongoing" then
+                status_ok = view.isFinished ~= true
+            end
+            local form_ok = lib.filter_form == nil
+                or (view.workForm or "") == lib.filter_form
+            local genre_ok = true
+            if lib.filter_genre == "" then
+                genre_ok = not has_tags
+            elseif lib.filter_genre ~= nil then
+                genre_ok = false
+                for _, tag in ipairs(tags) do
+                    if tag == lib.filter_genre then genre_ok = true break end
+                end
+            end
+            if status_ok and form_ok and genre_ok
+                and ATUtils.workMatchesQuery(view, lib.query) then
+                shown[#shown + 1] = view
+            end
+        end
+    end
+    ATUtils.sortWorks(shown, lib.sort)
+    return shown
+end
+
 function AuthorToday:buildLibraryItems()
     local lib = self:ensureLibraryState()
     local selected = Storage:read("selected_works") or {}
     local items = {}
 
-    local shown = {}
-    for _, work in ipairs(lib.works) do
-        if lib.filter == "all" or (work.inLibraryState or "") == lib.filter then
-            shown[#shown + 1] = work
-        end
-    end
-    sortWorks(shown, lib.sort)
+    local shown = self:filteredLibraryWorks()
 
     local cache = Storage:read("library_cache")
     local cached_at = cache and cache.cached_at or nil
@@ -752,12 +980,52 @@ function AuthorToday:buildLibraryItems()
         end,
     }
     items[#items + 1] = {
-        text = T(_("Сортировка: %1"), lib.sort == "title" and _("по названию") or _("по автору")),
+        text = T(_("Сортировка: %1"), SORT_LABELS[lib.sort] or lib.sort),
         callback = function()
-            lib.sort = lib.sort == "title" and "author" or "title"
-            self:refreshMenu()
+            self:openSubmenu(_("Сортировка"), self.buildSortItems)
         end,
     }
+    items[#items + 1] = {
+        text = T(_("Форма: %1"), lib.filter_form
+            and tostring(workFormLabel(lib.filter_form) or lib.filter_form) or _("все")),
+        callback = function()
+            self:openSubmenu(_("Фильтр по форме"), self.buildFormFilterItems)
+        end,
+    }
+    items[#items + 1] = {
+        text = T(_("Жанр: %1"), lib.filter_genre == nil and _("все")
+            or (lib.filter_genre == "" and _("без жанра") or lib.filter_genre)),
+        callback = function()
+            self:openSubmenu(_("Фильтр по жанру"), self.buildGenreFilterItems)
+        end,
+    }
+    items[#items + 1] = {
+        text = T(_("Статус: %1"), lib.filter_status == nil and _("все")
+            or STATUS_LABELS[lib.filter_status]),
+        callback = function()
+            self:openSubmenu(_("Фильтр по завершённости"), self.buildStatusFilterItems)
+        end,
+    }
+    items[#items + 1] = {
+        text = lib.query and T(_("Поиск: «%1» (нажмите, чтобы изменить)"), lib.query)
+            or _("Поиск по названию / автору / циклу"),
+        callback = function()
+            self:editLibrarySearch()
+        end,
+    }
+    if lib.query or lib.filter_form or lib.filter_genre or lib.filter_status or lib.filter ~= "all" then
+        items[#items + 1] = {
+            text = _("Сбросить поиск и фильтры"),
+            callback = function()
+                lib.query = nil
+                lib.filter_form = nil
+                lib.filter_genre = nil
+                lib.filter_status = nil
+                lib.filter = "all"
+                self:refreshMenu()
+            end,
+        }
+    end
     items[#items + 1] = {
         text = _("Обновить список с сервера"),
         callback = function()
@@ -783,29 +1051,32 @@ function AuthorToday:buildLibraryItems()
 
     if #shown == 0 then
         items[#items + 1] = {
-            text = _("Список пуст. Нажмите «Обновить список с сервера» (нужна сеть)."),
-            callback = function()
-                self:refreshLibraryList()
-            end,
+            text = lib.works and #lib.works > 0
+                and _("Ничего не найдено по текущим фильтрам и поиску.")
+                or _("Список пуст. Нажмите «Обновить список с сервера» (нужна сеть)."),
+            callback = function() end,
         }
         return items
     end
 
-    for _, work in ipairs(shown) do
-        local work_id = tostring(work.id)
+    for _, view in ipairs(shown) do
+        local work_id = tostring(view.id)
         local is_selected = selected[work_id] and true or false
         local downloaded = Storage:getWork(work_id)
-        local title = (work.authorFIO and work.authorFIO ~= ""
-                and (work.authorFIO .. " — ") or "") .. (work.title or work_id)
+        local title = (view.authorFIO and view.authorFIO ~= ""
+                and (view.authorFIO .. " — ") or "") .. (view.title or work_id)
         local suffix = ""
         if downloaded then suffix = suffix .. " • скачана" end
-        local shelf = shelfShortLabel(work.inLibraryState)
+        local shelf = shelfShortLabel(view.inLibraryState)
         if shelf then suffix = suffix .. " • " .. shelf end
+        if view.isFinished == false then suffix = suffix .. " • онгоинг" end
+        local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
+        if updated then suffix = suffix .. " • обн. " .. updated end
         items[#items + 1] = {
             text = (is_selected and "[v] " or "[   ] ") .. title .. suffix,
             callback = function()
                 self:openSubmenu(title, function()
-                    return self:buildLibraryWorkItems(work)
+                    return self:buildLibraryWorkItems(view)
                 end)
             end,
         }
@@ -819,6 +1090,30 @@ function AuthorToday:buildLibraryWorkItems(lib_work)
     local selected = Storage:read("selected_works") or {}
     local downloaded = Storage:getWork(work_id)
     local items = {}
+
+    -- сводка о книге: форма, цикл, статус, обновление, чтение
+    -- (данные кеша библиотеки, дополненные манифестом скачанной книги)
+    local view = enrichWork(lib_work)
+    local info_lines = {}
+    local form = workFormLabel(view.workForm)
+    if form then info_lines[#info_lines + 1] = T(_("Форма: %1"), tostring(form)) end
+    if view.seriesTitle and view.seriesTitle ~= "" then
+        info_lines[#info_lines + 1] = T(_("Цикл: %1"), tostring(view.seriesTitle))
+    end
+    if view.isFinished ~= nil then
+        info_lines[#info_lines + 1] = view.isFinished and _("Статус: завершена") or _("Статус: онгоинг")
+    end
+    local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
+    if updated then info_lines[#info_lines + 1] = T(_("Обновлено автором: %1"), updated) end
+    local added = formatIsoDate(view.addedToLibraryTime)
+    if added then info_lines[#info_lines + 1] = T(_("В библиотеке с %1"), added) end
+    local last_read = formatIsoDate(view.lastReadTime)
+    if last_read then info_lines[#info_lines + 1] = T(_("Последнее чтение: %1"), last_read) end
+    items[#items + 1] = {
+        text = #info_lines > 0 and table.concat(info_lines, "\n")
+            or _("Подробные данные появятся после обновления списка с сервера."),
+        callback = function() end,
+    }
 
     items[#items + 1] = {
         text = downloaded and _("Синхронизировать (обновить книгу)") or _("Скачать книгу"),
@@ -839,9 +1134,9 @@ function AuthorToday:buildLibraryWorkItems(lib_work)
     }
     if downloaded then
         items[#items + 1] = {
-            text = _("Открыть книгу"),
+            text = _("Открыть книгу (потребует выхода из плагина)"),
             callback = function()
-                self:openBook(downloaded.path)
+                self:openBook(downloaded.path, downloaded.title)
             end,
         }
         items[#items + 1] = {
@@ -861,7 +1156,7 @@ function AuthorToday:buildLibraryWorkItems(lib_work)
                     ok_text = _("Удалить"),
                     ok_callback = function()
                         pcall(os.remove, downloaded.path)
-                        removeDirRecursively(Storage:getDownloadFolder() .. "/" .. work_id)
+                        Storage:removeWorkCache(work_id)
                         Storage:removeWork(work_id)
                         self:refreshMenu()
                     end,
@@ -903,7 +1198,8 @@ end
 -- ------------------------------------------------------------------
 
 function AuthorToday:showDownloadedBooks()
-    self:showMenu(_("Скачанные книги"), self.buildDownloadedItems)
+    -- openSubmenu, а не showMenu: стек сохраняется, «← Назад» ведёт в корень
+    self:openSubmenu(_("Скачанные книги"), self.buildDownloadedItems)
 end
 
 function AuthorToday:buildDownloadedItems()
@@ -935,9 +1231,9 @@ function AuthorToday:buildDownloadedWorkItems(work)
     local work_id = tostring(work.id)
     return {
         {
-            text = _("Открыть книгу"),
+            text = _("Открыть книгу (потребует выхода из плагина)"),
             callback = function()
-                self:openBook(work.path)
+                self:openBook(work.path, work.title)
             end,
         },
         {
@@ -962,7 +1258,7 @@ function AuthorToday:buildDownloadedWorkItems(work)
                     ok_text = _("Удалить"),
                     ok_callback = function()
                         pcall(os.remove, work.path)
-                        removeDirRecursively(Storage:getDownloadFolder() .. "/" .. work_id)
+                        Storage:removeWorkCache(work_id)
                         Storage:removeWork(work.id)
                         self:popMenu() -- назад к списку скачанных (уже без книги)
                     end,
@@ -972,7 +1268,26 @@ function AuthorToday:buildDownloadedWorkItems(work)
     }
 end
 
-function AuthorToday:openBook(path)
+--[[
+Открывает скачанный FB2 в ридере KOReader. Открытие книги полностью заменяет
+экран плагина, поэтому по требованию пользователя операция всегда
+подтверждается: «операция потребует выхода из плагина — выполнить?».
+already_confirmed=true используется, когда пользователь уже ответил «да»
+на тот же вопрос сразу после скачивания.
+]]
+function AuthorToday:openBook(path, title, already_confirmed)
+    if not already_confirmed then
+        UIManager:show(ConfirmBox:new{
+            text = T(_("Операция «Открыть книгу» потребует выхода из плагина.\n\nОткрыть «%1»?"),
+                title or tostring(path)),
+            ok_text = _("Да"),
+            cancel_text = _("Нет"),
+            ok_callback = function()
+                self:openBook(path, title, true)
+            end,
+        })
+        return
+    end
     self:closeMenu()
     local ReaderUI_ok, ReaderUI = pcall(require, "apps/reader/readerui")
     local ok = ReaderUI_ok and pcall(function()
@@ -1142,12 +1457,12 @@ function AuthorToday:downloadWorkById(work_id)
             local work = Storage:getWork(work_id)
             self:refreshMenuSafe()
             UIManager:show(ConfirmBox:new{
-                text = T(_("Книга скачана: %1\n\nОткрыть её сейчас?"),
+                text = T(_("Книга скачана: %1\n\nОткрыть её сейчас? Операция потребует выхода из плагина."),
                     work and work.title or tostring(work_id)),
-                ok_text = _("Открыть"),
-                cancel_text = _("Закрыть"),
+                ok_text = _("Да"),
+                cancel_text = _("Нет"),
                 ok_callback = function()
-                    if work and work.path then self:openBook(work.path) end
+                    if work and work.path then self:openBook(work.path, work.title, true) end
                 end,
             })
         end)
@@ -1537,9 +1852,18 @@ end
 --[[
 Синхронизирует одну книгу из библиотеки. Возвращает ok, err.
 Запись о книге в манифесте создаётся/обновляется.
+
+Кеш скачанного (HTML глав, обложка, meta.json) лежит во временной папке
+кеша плагина (AuthorTodayStorage:getCacheDir), готовый FB2 — в папке загрузки.
+meta.json хранит по каждой главе crc32 расшифрованного HTML и время её
+последнего изменения на сайте — по ним инкрементальный режим находит
+изменённые главы онгоинга без полной перекачки.
 ]]
 function AuthorToday:syncOneWork(lib_work, stats)
     local work_id = tostring(lib_work.id)
+
+    -- одноразовая миграция старого кеша (HTML лежал рядом с книгой)
+    pcall(function() Storage:migrateWorkCache(work_id) end)
 
     -- метаданные книги: мобильный API, при неудаче — страница ридера;
     -- в cookie-режиме API недоступен (Bearer-токена нет), берём сразу ридер
@@ -1582,8 +1906,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
     local add_images = select(1, Storage:workSetting(work_id, "add_images"))
     local mode = select(1, Storage:workSetting(work_id, "update_mode"))
 
-    -- папка кеша книги
-    local folder = Storage:getDownloadFolder() .. "/" .. work_id
+    -- папка кеша книги (temp): HTML глав и обложка
+    local cache_dir = Storage:getWorkCacheDir(work_id)
 
     -- обложка
     local cover = nil
@@ -1593,7 +1917,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
             cover_url = cover_url:gsub("%?.*$", "")
         end
         if cover_url then
-            local cover_path = folder .. "/cover.img"
+            local cover_path = cache_dir .. "/cover.img"
             local data = readFile(cover_path)
             local mime = "image/jpeg"
             if mode == "full" or not data then
@@ -1608,28 +1932,37 @@ function AuthorToday:syncOneWork(lib_work, stats)
         end
     end
 
-    -- какие главы качать
+    -- какие главы качать: нет в кеше / изменилась дата изменения на сайте /
+    -- изменилась длина текста (см. ATUtils.diffChapters)
     local cached_ids = Storage:getCachedChapterIds(work_id)
-    local to_fetch = ATUtils.diffChapters(chapters_remote, cached_ids, mode)
+    local cached_meta = Storage:loadWorkMeta(work_id)
+    local to_fetch = ATUtils.diffChapters(chapters_remote, cached_ids, mode, cached_meta)
 
     local failed_chapters = {}
     for i, chapter in ipairs(to_fetch) do
         Trapper:info(T(_("Author.Today: %1 — глава %2/%3"), details.title or work_id, i, #to_fetch))
         local chapter_result = Client:fetchChapter(work_id, chapter.id)
         if chapter_result.ok then
-            writeFile(ATUtils.chapterCachePath(Storage:getDownloadFolder(), work_id, chapter.id), chapter_result.html)
+            writeFile(ATUtils.chapterCachePath(Storage:getCacheDir(), work_id, chapter.id), chapter_result.html)
             cached_ids[chapter.id] = true
+            cached_meta[chapter.id] = {
+                crc32 = ATUtils.crc32(chapter_result.html),
+                update_time = chapter.lastModificationTime,
+                text_length = tonumber(chapter.textLength),
+                title = chapter.title,
+            }
         else
             failed_chapters[#failed_chapters + 1] = chapter_result.error
         end
     end
+    Storage:saveWorkMeta(work_id, cached_meta)
 
     -- сборка FB2 из всего кеша (в порядке сервера)
     local chapters_for_fb2 = {}
     local cached_any = 0
     for _, chapter in ipairs(chapters_remote) do
         if not (chapter.isAvailable == false or chapter.isDraft == true) then
-            local path = ATUtils.chapterCachePath(Storage:getDownloadFolder(), work_id, chapter.id)
+            local path = ATUtils.chapterCachePath(Storage:getCacheDir(), work_id, chapter.id)
             local html = readFile(path)
             if html then
                 cached_any = cached_any + 1
@@ -1707,6 +2040,13 @@ function AuthorToday:syncOneWork(lib_work, stats)
             or (prev_entry and prev_entry.in_library_state),
         last_sync = os.time(),
         chapters = {},
+        -- поля для фильтров и сортировок браузера библиотеки
+        work_form = details.workForm,
+        series_title = details.seriesTitle,
+        series_order = details.seriesOrder,
+        tags = details.tags or {},
+        is_finished = details.isFinished,
+        last_update_time = details.lastUpdateTime or details.lastModificationTime,
     }
     for _, chapter in ipairs(chapters_for_fb2) do
         manifest_entry.chapters[#manifest_entry.chapters + 1] = {
@@ -1732,6 +2072,86 @@ function AuthorToday:syncOneWork(lib_work, stats)
         return true, nil -- книга скачана частично; ошибки глав не считаем фатальными
     end
     return true, nil
+end
+
+-- ------------------------------------------------------------------
+-- Сбор жанров библиотеки с сервера (для фильтра по жанру)
+-- ------------------------------------------------------------------
+
+--[[
+Жанры приходят только с /v1/work/{id}/details, поэтому для полноценного
+фильтра по жанру их нужно собрать отдельно: для каждой книги без тегов
+выполняется один запрос деталей, результат сохраняется в кеш библиотеки.
+]]
+function AuthorToday:collectGenresFromServer()
+    connectedOrWait(function()
+        Trapper:wrap(function()
+            if not self:prepareSync(false) then return end
+            local lib = self:ensureLibraryState()
+            local cache = Storage:read("library_cache")
+            local works = (cache and type(cache.works) == "table") and cache.works or lib.works
+
+            local todo = {}
+            for _, work in ipairs(works) do
+                if not (work.tags and #work.tags > 0) then
+                    todo[#todo + 1] = work
+                end
+            end
+            Trapper:reset()
+
+            if #todo == 0 then
+                UIManager:show(InfoMessage:new{
+                    text = _("Жанры всех книг уже известны."), timeout = 4 })
+                return
+            end
+
+            UIManager:show(ConfirmBox:new{
+                text = T(_("Для сбора жанров будет выполнено %1 запросов к сайту (по одному на книгу) — это может занять несколько минут. Запустить?"), #todo),
+                ok_text = _("Собрать"),
+                cancel_text = _("Отмена"),
+                ok_callback = function()
+                    connectedOrWait(function()
+                        Trapper:wrap(function()
+                            if not self:prepareSync(false) then return end
+                            local collected, failed = 0, 0
+                            for index, work in ipairs(todo) do
+                                Trapper:info(T(_("Author.Today: жанры %1/%2 — %3"),
+                                    index, #todo, work.title or tostring(work.id)))
+                                local result = Client:getWorkDetails(tostring(work.id))
+                                if result.ok then
+                                    local details = result.details
+                                    work.tags = details.tags or {}
+                                    -- заодно дополняем данные для сортировок/фильтров
+                                    work.workForm = work.workForm or details.workForm
+                                    work.seriesTitle = work.seriesTitle or details.seriesTitle
+                                    work.seriesOrder = work.seriesOrder or details.seriesOrder
+                                    if work.isFinished == nil then
+                                        work.isFinished = details.isFinished
+                                    end
+                                    work.lastUpdateTime = work.lastUpdateTime
+                                        or details.lastUpdateTime
+                                    collected = collected + 1
+                                else
+                                    failed = failed + 1
+                                end
+                            end
+                            cache = Storage:read("library_cache")
+                            if cache and type(cache.works) == "table" then
+                                -- work — те же таблицы, что в кеше: сохраняем обновлённый кеш
+                                Storage:write("library_cache", cache)
+                            end
+                            Trapper:reset()
+                            self:refreshMenuSafe()
+                            UIManager:show(InfoMessage:new{
+                                text = T(_("Жанры собраны для %1 книг, ошибок: %2."), collected, failed),
+                                timeout = 5,
+                            })
+                        end)
+                    end)
+                end,
+            })
+        end)
+    end)
 end
 
 return AuthorToday
