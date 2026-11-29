@@ -1,0 +1,10 @@
+# Netscape HTTP Cookie File
+# https://curl.haxx.se/rfc/cookie_spec.html
+# This is a generated file! Do not edit.
+
+.author.today	TRUE	/	FALSE	1824722017	__ddg1_	fake_ddg_value
+author.today	FALSE	/	FALSE	1827349200	AT_RRG	fake_rrg_value
+author.today	FALSE	/	TRUE	1796923252	LoginCookie	fake_login_cookie_value_0123456789abcdef
+author.today	FALSE	/	TRUE	1796923252	ngLoginCookie	0123456789abcdef0123456789abcdef
+author.today	FALSE	/	FALSE	0	CSRFToken	fake_csrf_token_value
+other.site	FALSE	/	FALSE	1796923252	LoginCookie	alien_value_not_imported
