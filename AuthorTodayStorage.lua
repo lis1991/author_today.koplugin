@@ -33,6 +33,8 @@ local AuthorTodayStorage = {
         request_delay = 0.8,         -- пауза между HTTP-запросами, сек
         download_folder = nil,       -- вычисляется лениво (см. getDownloadFolder)
         works = {},                  -- манифест скачанных книг
+        library_cache = nil,         -- { works = {...}, cached_at = os.time() } — список библиотеки для браузера
+        selected_works = {},         -- { [workId] = true } — отметки «синхронизировать отмеченные»
         library_last_sync = nil,
     },
 }
