@@ -23,6 +23,7 @@ local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local ConfirmBox = require("ui/widget/confirmbox")
 local Menu = require("ui/widget/menu")
+local CenterContainer = require("ui/widget/container/centercontainer")
 local Event = require("ui/event")
 local Dispatcher = require("dispatcher")
 local Trapper = require("ui/trapper")
@@ -164,24 +165,51 @@ end
 -- Меню
 -- ------------------------------------------------------------------
 
+--[[
+Полноэкранный список-меню (каноничный паттерн KOReader, как в
+readerbookmark.lua: список закладок):
+  - CenterContainer на весь экран с covers_fullscreen = true — подсказка
+    UIManager, что окно занимает весь экран: перерисовка выполняется
+    полным рефрешем и на e-ink не остаётся «призраков» открытой книги;
+  - Menu без width/height — по умолчанию занимает весь экран;
+  - список пунктов передаётся строго в item_table (поля items у Menu нет).
+]]
 function AuthorToday:showMenu(title, items)
+    self:closeMenu()
+    local menu_container = CenterContainer:new{
+        dimen = Screen:getSize(),
+        covers_fullscreen = true,
+    }
+    local menu = Menu:new{
+        title = title,
+        item_table = items,
+        is_enable_shortcut = false,
+        is_borderless = true,
+        is_popout = false,
+        show_parent = menu_container,
+    }
+    -- close_callback вызывается Menu после каждого выбора пункта-листа,
+    -- поэтому закрываем только «свой» контейнер: если колбэк пункта уже
+    -- открыл новое меню (self.menu заменён), сюда попадать нельзя.
+    menu.close_callback = function()
+        if self.menu ~= menu_container then return end
+        self.menu = nil
+        self.menu_widget = nil
+        UIManager:close(menu_container)
+    end
+    table.insert(menu_container, menu)
+    self.menu = menu_container
+    self.menu_widget = menu
+    UIManager:show(menu_container)
+end
+
+-- Закрывает текущее меню плагина (если открыто)
+function AuthorToday:closeMenu()
     if self.menu then
         UIManager:close(self.menu)
         self.menu = nil
+        self.menu_widget = nil
     end
-    self.menu = Menu:new{
-        title = title,
-        items = items,
-        width = Screen:getWidth() * 0.85,
-        height = Screen:getHeight() * 0.8,
-        is_enable_shortcut = false,
-        is_borderless = true,
-        see_all = false,
-    }
-    self.menu.close_callback = function()
-        self.menu = nil
-    end
-    UIManager:show(self.menu)
 end
 
 function AuthorToday:showMainMenu()
@@ -189,7 +217,7 @@ function AuthorToday:showMainMenu()
         {
             text = _("Синхронизировать избранное"),
             callback = function()
-                self.menu = nil
+                self:closeMenu()
                 self:syncLibrary()
             end,
         },
@@ -579,10 +607,7 @@ function AuthorToday:showBookActions(work)
 end
 
 function AuthorToday:openBook(path)
-    if self.menu then
-        UIManager:close(self.menu)
-        self.menu = nil
-    end
+    self:closeMenu()
     local ReaderUI_ok, ReaderUI = pcall(require, "apps/reader/readerui")
     local ok = ReaderUI_ok and pcall(function()
         ReaderUI:showReader(path)
