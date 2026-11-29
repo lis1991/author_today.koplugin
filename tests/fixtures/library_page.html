@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ru">
+<body>
+<script>app.init("profileLibrary",
+            {"isCurrentUser":true,"userId":42737,"readingCount":2,"savedCount":1,"finishedCount":1,
+             "allCount":4,"activeTab":"reading","isWorkMarkEnabled":true,
+             "defaultFilters":{"tab":"reading","format":"","form":"","state":"","mark":"","page":"1","sorting":""}});</script>
+
+<div class="works shelf fixed-size-workcards">
+        <div class="workcard no-status" data-work-id="564935" data-work='{"id":564935,"state":"reading","isLiked":false,"marks":[],"format":"EBook"}'>
+            <div class="work-cover-wrapper">
+                <div class="work-cover">
+                    <div class="work-cover-content">
+                            <img src="https://cm.author.today/content/2026/03/15/a1.jpg?width=153&amp;height=200&amp;rmode=max" alt="" class="cover-image ebook-cover-image" />
+                    </div>
+                </div>
+            </div>
+            <div class="workcard-title">Тест &amp; Книга</div>
+            <div class="workcard-authors">Автор Один</div>
+        </div>
+        <div class="workcard" data-work-id="342061" data-work='{"id":342061,"state":"reading","isLiked":false,"marks":[]}'>
+            <div class="work-cover-wrapper">
+                <img src="https://cm.author.today/content/2026/02/10/a2.jpg" alt="" class="cover-image ebook-cover-image" />
+            </div>
+            <div class="workcard-title">Вторая</div>
+            <div class="workcard-authors">Автор Два</div>
+        </div>
+</div>
+
+<div class="books shelf">
+    <div class="bookcard" id="work-597739" data-work='{"id":597739,"state":"saved","isLiked":false,"marks":[]}'>
+        <div class="bookcard-content">
+            <div class="book-cover cover-with-buttons">
+                <div class="book-cover-content ">
+                    <div class="cover-image fade-box ebook-cover-image">
+                        <img data-src="https://cm.author.today/content/2026/05/25/b1.jpg?width=153&amp;height=200&amp;rmode=max"
+                             alt="Обложка" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" class="lazyload">
+                    </div>
+                    <a data-pjax href="/work/597739" class="book-cover-content-overlay"></a>
+                </div>
+            </div>
+        </div>
+        <div class="bookcard-footer">
+            <h4 class="bookcard-title"><a href="/work/597739">Чужая судьба</a></h4>
+                <h5 class="bookcard-authors">
+                    <a data-pjax="" href="/u/id95451088/works">Полина Галинская</a>
+                </h5>
+        </div>
+    </div>
+    <div class="bookcard" id="work-547829" data-work='{"id":547829,"state":"finished","isLiked":false,"marks":[]}'>
+        <div class="book-cover cover-with-buttons">
+            <div class="book-cover-content ">
+                <div class="cover-image fade-box ebook-cover-image">
+                    <img data-src="https://cm.author.today/content/2026/01/02/b2.jpg"
+                         alt="Обложка" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" class="lazyload">
+                </div>
+            </div>
+        </div>
+        <div class="bookcard-footer">
+            <h4 class="bookcard-title"><a href="/work/547829">Третья книга</a></h4>
+                <h5 class="bookcard-authors">
+                    <a href="/u/author2/works">Автор Три</a>
+                </h5>
+        </div>
+    </div>
+</div>
+
+<ul class="pagination">
+    <li class="next skipToNext"><a href="/u/testuser/library?page=2" rel="next">—&gt;</a></li>
+</ul>
+</body>
+</html>
