@@ -2,11 +2,14 @@
 ATUtils.lua — чистая логика плагина author_today.koplugin, без зависимостей от KOReader.
 
 Содержит:
-  - utf8_decode / utf8_encode  — работа с UTF-8 в Lua 5.1
+  - utf8_decode / utf8_encode / lower — работа с UTF-8 и кириллицей в Lua 5.1
   - decryptChapterText         — расшифровка текста главы Author.Today (порт decryptText
                                  из AuthorTodayExtractor v1.12.1 by Ox90, MIT)
   - parseReaderIndex           — разбор app.init("readerIndex", {...}) страницы /reader/{id}
-  - diffChapters               — список глав для скачивания (инкрементальный/полный режим)
+  - diffChapters               — список глав для скачивания (новые/изменённые,
+                                 сверка по дате изменения и meta.json)
+  - crc32                      — zlib-crc32 для meta.json кеша глав
+  - sortWorks / workMatchesQuery — сортировки (6 режимов) и единый поиск библиотеки
   - safeFilename               — безопасное имя файла
   - json                       — минимальный JSON-кодек (см. ATJson.lua)
 
@@ -292,29 +295,187 @@ end
 --[[
 Считает, какие главы нужно скачать.
 
-remote_chapters — список { {id, title, textLength, isAvailable?, isDraft?}, ... }
+remote_chapters — список { {id, title, textLength, isAvailable?, isDraft?,
+                            lastModificationTime?}, ... }
 cached_ids      — множество уже скачанных id (table: id -> true)
-mode            — "incremental" (только новые) | "full" (все доступные заново)
+mode            — "incremental" (только новые/изменённые) | "full" (все заново)
+cached_meta     — метаданные кеша: { [id] = { update_time?, text_length? } }
+                  (см. AuthorTodayStorage:loadWorkMeta). Глава перекачивается,
+                  если она не в кеше, либо если у неё изменилась дата изменения
+                  на сайте (lastModificationTime) или длина текста.
 
 Возвращает список глав для скачивания и суммарное число доступных глав.
 ]]
-function ATUtils.diffChapters(remote_chapters, cached_ids, mode)
+function ATUtils.diffChapters(remote_chapters, cached_ids, mode, cached_meta)
     local to_fetch, available_count = {}, 0
     for _, ch in ipairs(remote_chapters or {}) do
         local unavailable = ch.isAvailable == false
         local draft = ch.isDraft == true
         if not unavailable and not draft then
             available_count = available_count + 1
-            if mode == "full" or not (cached_ids and cached_ids[tostring(ch.id)]) then
+            local id = tostring(ch.id)
+            local needs_refetch = false
+            if mode == "full" then
+                needs_refetch = true
+            elseif not (cached_ids and cached_ids[id]) then
+                needs_refetch = true
+            else
+                local meta = cached_meta and cached_meta[id] or nil
+                if meta then
+                    -- глава уже в кеше: проверяем, не изменилась ли она на сайте
+                    if meta.update_time and ch.lastModificationTime
+                        and tostring(meta.update_time) ~= tostring(ch.lastModificationTime) then
+                        needs_refetch = true
+                    elseif meta.text_length and ch.textLength
+                        and tonumber(meta.text_length) ~= tonumber(ch.textLength) then
+                        needs_refetch = true
+                    end
+                end
+                -- без метаданных (старый кеш без meta.json) считаем главу неизменной:
+                -- недостающее доберётся миграцией или полной перекачкой
+            end
+            if needs_refetch then
                 to_fetch[#to_fetch + 1] = {
-                    id = tostring(ch.id),
+                    id = id,
                     title = ch.title,
                     textLength = ch.textLength,
+                    lastModificationTime = ch.lastModificationTime,
                 }
             end
         end
     end
     return to_fetch, available_count
+end
+
+---------------------------------------------------------------
+-- CRC32 (для meta.json кеша глав)
+---------------------------------------------------------------
+
+-- Стандартный zlib-crc32 (полином 0xEDB88320). Эталон: crc32("123456789") == 0xCBF43926.
+-- Без битовых операторов (Lua 5.1-совместимо, как xor_values выше).
+local crc32_table = nil
+local function buildCrc32Table()
+    local table_ = {}
+    for i = 0, 255 do
+        local c = i
+        for _ = 1, 8 do
+            if c % 2 == 1 then
+                c = xor_values(math.floor(c / 2), 0xEDB88320)
+            else
+                c = math.floor(c / 2)
+            end
+        end
+        table_[i] = c
+    end
+    return table_
+end
+
+-- data — байтовая строка; возвращает число 0…4294967295.
+function ATUtils.crc32(data)
+    if not crc32_table then crc32_table = buildCrc32Table() end
+    local crc = 0xFFFFFFFF
+    for i = 1, #data do
+        local index = xor_values(crc % 256, data:byte(i))
+        crc = xor_values(math.floor(crc / 256), crc32_table[index])
+    end
+    return xor_values(crc, 0xFFFFFFFF)
+end
+
+---------------------------------------------------------------
+-- Сортировка и поиск по библиотеке
+---------------------------------------------------------------
+
+--[[
+Стабильная сортировка списка работ по ключу sort_key:
+  "last_read" — по последним прочитанным (lastReadTime);
+  "updated"   — по дате обновления автором (lastUpdateTime);
+  "added"     — по дате добавления в библиотеку (addedToLibraryTime);
+  "title"     — по названию;
+  "author"    — по автору (затем названию);
+  "series"    — по циклу (seriesTitle, затем порядку и названию).
+
+Работы без значения даты/поля ставятся в конец в исходном порядке.
+Даты приходят строками ISO — лексикографический порядок совпадает
+с хронологическим; по датам сортировка убывающая (свежее сверху, как
+на сайте), по текстовым полям — возрастающая. Исходный список не меняется.
+]]
+function ATUtils.sortWorks(works, sort_key)
+    local shown = {}
+    for _, work in ipairs(works) do shown[#shown + 1] = work end
+
+    -- дата-сортировка убывающая; без даты — в конец; равные — исходный порядок
+    local function cmp_dates_desc(a, b, keys)
+        local va, vb = nil, nil
+        for _, key in ipairs(keys) do
+            va = va or a[key]
+            vb = vb or b[key]
+        end
+        if va and vb and va ~= vb then return va > vb end
+        if va and not vb then return true end   -- у b нет даты: b в конец
+        if not va and vb then return false end
+        return nil                              -- равенство/оба nil: исходный порядок
+    end
+
+    local function cmp_text(a, b, keys)
+        local va, vb = "", ""
+        for _, key in ipairs(keys) do
+            va = va .. tostring(a[key] or "")
+            vb = vb .. tostring(b[key] or "")
+        end
+        return ATUtils.lower(va) < ATUtils.lower(vb)
+    end
+
+    if sort_key == "last_read" or sort_key == "updated" or sort_key == "added" then
+        local keys = sort_key == "last_read" and { "lastReadTime" }
+            or sort_key == "updated" and { "lastUpdateTime", "lastModificationTime" }
+            or { "addedToLibraryTime" }
+        local order = {}
+        for i, work in ipairs(shown) do order[work] = i end
+        table.sort(shown, function(a, b)
+            local result = cmp_dates_desc(a, b, keys)
+            if result ~= nil then return result end
+            -- равные даты/обе nil — сохраняем исходный порядок
+            return order[a] < order[b]
+        end)
+    elseif sort_key == "series" then
+        local order = {}
+        for i, work in ipairs(shown) do order[work] = i end
+        table.sort(shown, function(a, b)
+            local sa, sb = tostring(a.seriesTitle or ""), tostring(b.seriesTitle or "")
+            if sa == "" and sb ~= "" then return false end  -- без цикла — в конец
+            if sb == "" and sa ~= "" then return true end
+            if sa ~= sb then return ATUtils.lower(sa) < ATUtils.lower(sb) end
+            local na, nb = tonumber(a.seriesOrder) or 0, tonumber(b.seriesOrder) or 0
+            if na ~= nb then return na < nb end
+            return order[a] < order[b]
+        end)
+    elseif sort_key == "title" then
+        table.sort(shown, function(a, b) return cmp_text(a, b, { "title" }) end)
+    else -- "author" и значение по умолчанию
+        table.sort(shown, function(a, b)
+            local fa, fb = ATUtils.lower(a.authorFIO or ""), ATUtils.lower(b.authorFIO or "")
+            if fa ~= fb then return fa < fb end
+            return ATUtils.lower(a.title or "") < ATUtils.lower(b.title or "")
+        end)
+    end
+    return shown
+end
+
+--[[
+Единый поиск: истинно, если запрос (уже в нижнем регистре) встречается в
+названии, имени автора/соавтора или названии цикла.
+]]
+function ATUtils.workMatchesQuery(work, query_lower)
+    if not query_lower or query_lower == "" then return true end
+    -- поля перебираем по именам: конструктор {work.title, …} при nil-названии
+    -- оставляет дыру в начале массива, и ipairs не видит остальные поля
+    for _, key in ipairs({ "title", "authorFIO", "coAuthorFIO", "author", "seriesTitle" }) do
+        local value = work[key]
+        if value and ATUtils.lower(tostring(value)):find(query_lower, 1, true) then
+            return true
+        end
+    end
+    return false
 end
 
 ---------------------------------------------------------------
@@ -327,6 +488,23 @@ function ATUtils.safeFilename(name, max_len)
     if #result > (max_len or 120) then result = result:sub(1, max_len or 120) end
     if result == "" then result = "book" end
     return result
+end
+
+--[[
+Нижний регистр с поддержкой кириллицы: встроенный string.lower в Lua
+трогает только ASCII, а поиск и сортировка по книгам в основном по-русски.
+Обрабатываются латиница, А-Я (U+0410…U+042F) и Ё→ё.
+]]
+function ATUtils.lower(str)
+    local points = ATUtils.utf8_decode(tostring(str or ""))
+    for i, cp in ipairs(points) do
+        if (cp >= 0x41 and cp <= 0x5A) or (cp >= 0x410 and cp <= 0x42F) then
+            points[i] = cp + 0x20
+        elseif cp == 0x401 then
+            points[i] = 0x451
+        end
+    end
+    return ATUtils.utf8_encode(points)
 end
 
 function ATUtils.trim(s)
