@@ -680,6 +680,8 @@ function AuthorToday:syncWorksList(works)
                 (lib_work.title or tostring(lib_work.id)) .. ": " .. (err or "?")
         end
     end
+    -- манифест писался без flush (см. Storage:saveWork): сбрасываем файл один раз
+    Storage:flush()
     return stats, failed_titles
 end
 
@@ -2022,6 +2024,12 @@ function AuthorToday:syncOneWork(lib_work, stats)
                 pcall(os.remove, prev_entry.path)
             end
             if Storage:writeFile(path, server_fb2.data) then
+                -- книга стала серверной: локальный кеш глав (если был) больше
+                -- не используется — удаляем, иначе он лежит мёртвым грузом в
+                -- {data}/cache/author_today/{id} до явного удаления книги
+                if prev_entry and not prev_entry.server_built then
+                    Storage:removeWorkCache(work_id)
+                end
                 Storage:saveWork({
                     id = work_id,
                     title = meta.title,
@@ -2039,7 +2047,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     genre_ids = workGenreIds(details),
                     is_finished = details.isFinished,
                     last_update_time = details.lastUpdateTime or details.lastModificationTime,
-                })
+                }, true)
                 if stats then
                     if prev_entry then
                         stats.updated = stats.updated + 1
@@ -2109,6 +2117,17 @@ function AuthorToday:syncOneWork(lib_work, stats)
         end
     end
     Storage:saveWorkMeta(work_id, cached_meta)
+
+    -- убрать кеш глав, которых больше нет в книге (удалены автором/модерацией):
+    -- иначе файлы .html.cache живут в {cache}/{workId} бесконечно
+    local remote_ids = {}
+    for _, chapter in ipairs(chapters_remote) do remote_ids[tostring(chapter.id)] = true end
+    for _, entry in ipairs(Storage:listDir(cache_dir) or {}) do
+        local chapter_id = entry:match("^(%d+)%.html%.cache$")
+        if chapter_id and not remote_ids[chapter_id] then
+            pcall(os.remove, cache_dir .. "/" .. entry)
+        end
+    end
 
     -- сборка FB2 из всего кеша (в порядке сервера)
     local chapters_for_fb2 = {}
@@ -2208,7 +2227,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
             title = chapter.title,
         }
     end
-    Storage:saveWork(manifest_entry)
+    Storage:saveWork(manifest_entry, true)
 
     if stats then
         local had_before = prev_entry ~= nil
