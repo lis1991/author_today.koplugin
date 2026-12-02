@@ -89,10 +89,20 @@ function AuthorTodayStorage:read(key, default)
 end
 
 function AuthorTodayStorage:write(key, value)
-    local settings = self:open()
-    settings:saveSetting(key, value)
-    settings:flush()
+    self:saveSetting(key, value)
+    self:flush()
     logger.dbg("author_today.koplugin: setting saved:", key)
+end
+
+-- Теми же данными, но без записи файла: flush() перезаписывает ВЕСЬ файл
+-- настроек (вместе с library_cache на сотни/тысячи книг) — в цикле синхронизации
+-- это мегабайты на каждую книгу. Вызывающий код сбрасывает файл один раз в конце.
+function AuthorTodayStorage:saveSetting(key, value)
+    self:open():saveSetting(key, value)
+end
+
+function AuthorTodayStorage:flush()
+    self:open():flush()
 end
 
 -- ------------------------------------------------------------------
@@ -104,10 +114,11 @@ function AuthorTodayStorage:getWork(work_id)
     return works[tostring(work_id)]
 end
 
-function AuthorTodayStorage:saveWork(work)
+-- no_flush = true — не писать файл настроек (пакетная запись в syncWorksList).
+function AuthorTodayStorage:saveWork(work, no_flush)
     local works = self:read("works") or {}
     works[tostring(work.id)] = work
-    self:write("works", works)
+    if no_flush then self:saveSetting("works", works) else self:write("works", works) end
 end
 
 function AuthorTodayStorage:removeWork(work_id)

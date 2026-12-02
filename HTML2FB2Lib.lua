@@ -19,18 +19,45 @@ local function escape(value)
         :gsub('"', "&quot;"):gsub("'", "&apos;")
 end
 
+-- По 3 байта за шаг, 6-битные группы — через предвычисленные 2-символьные пары
+-- (интернированные строки, без мусора), буфер сбрасывается чанками по 3 КБ входа,
+-- чтобы таблица не росла до размера файла. Старая версия разворачивала каждый байт
+-- в 8-символьную двоичную строку и конкатенировала её: ~8x памяти и ~8x медленнее.
+local BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local base64_pairs -- [0..4095] -> два символа; заполняется при первом вызове
+
 local function base64(data)
-    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    return ((data:gsub(".", function(char)
-        local byte, bits = char:byte(), ""
-        for i = 8, 1, -1 do bits = bits .. (byte % 2 ^ i - byte % 2 ^ (i - 1) > 0 and "1" or "0") end
-        return bits
-    end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(bits)
-        if #bits < 6 then return "" end
-        local value = 0
-        for i = 1, 6 do if bits:sub(i, i) == "1" then value = value + 2 ^ (6 - i) end end
-        return alphabet:sub(value + 1, value + 1)
-    end) .. ({ "", "==", "=" })[#data % 3 + 1])
+    if not base64_pairs then
+        base64_pairs = {}
+        for value = 0, 4095 do
+            local high = math.floor(value / 64) + 1
+            base64_pairs[value] = BASE64_ALPHABET:sub(high, high)
+                .. BASE64_ALPHABET:sub(value % 64 + 1, value % 64 + 1)
+        end
+    end
+    local out, buf = {}, {}
+    local i, n = 1, #data
+    while i <= n do
+        local limit = math.min(i + 3 * 1024 - 1, n)
+        for k = i, limit, 3 do
+            local a, b, c = data:byte(k, k + 2)
+            local trip = a * 0x10000 + (b or 0) * 0x100 + (c or 0)
+            buf[#buf + 1] = base64_pairs[math.floor(trip / 4096)]
+            if c then
+                buf[#buf + 1] = base64_pairs[trip % 4096]
+            elseif b then
+                local third = math.floor(trip / 64) % 64 + 1
+                buf[#buf + 1] = BASE64_ALPHABET:sub(third, third)
+                buf[#buf + 1] = "="
+            else
+                buf[#buf + 1] = "=="
+            end
+        end
+        out[#out + 1] = table.concat(buf)
+        for j = 1, #buf do buf[j] = nil end
+        i = limit + 1
+    end
+    return table.concat(out)
 end
 
 local Element = {}
@@ -57,9 +84,9 @@ function Element:xml()
         -- "#text"-элементы, поэтому при наличии детей выводим их содержимое,
         -- иначе весь текст внутри <span> терялся бы.
         if #self.children > 0 then
-            local content = self.value and escape(self.value) or ""
-            for _, child in ipairs(self.children) do content = content .. child:xml() end
-            return content
+            local parts = { self.value and escape(self.value) or "" }
+            for _, child in ipairs(self.children) do parts[#parts + 1] = child:xml() end
+            return table.concat(parts)
         end
         return escape(self.value)
     end
@@ -68,10 +95,19 @@ function Element:xml()
         if value ~= nil and value ~= "" then attributes[#attributes + 1] = " " .. key .. "=\"" .. escape(value) .. "\"" end
     end
     table.sort(attributes)
-    local content = self.value and escape(self.value) or ""
-    for _, child in ipairs(self.children) do content = content .. child:xml() end
-    if content == "" and self.name == "empty-line" then return "<empty-line/>" end
-    return "<" .. self.name .. table.concat(attributes) .. ">" .. content .. "</" .. self.name .. ">"
+    -- Накапливаем в таблице, а не «content = content .. child»: на большой книге
+    -- цепочка конкатенаций даёт O(n²) копирований и сильный GC-шум.
+    local parts = { "<", self.name, table.concat(attributes), ">" }
+    if self.value then parts[#parts + 1] = escape(self.value) end
+    for _, child in ipairs(self.children) do parts[#parts + 1] = child:xml() end
+    if self.name == "empty-line" and #self.children == 0
+        and (not self.value or escape(self.value) == "") then
+        return "<empty-line/>"
+    end
+    parts[#parts + 1] = "</"
+    parts[#parts + 1] = self.name
+    parts[#parts + 1] = ">"
+    return table.concat(parts)
 end
 
 local function text(value) return Element.new("#text", value) end
