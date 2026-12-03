@@ -873,7 +873,7 @@ end
 
 --[[
 Ставит книги на полку — «статус чтения» в терминах сайта (WorkInLibraryState):
-"Reading" («Читаю"), "Saved" («Отложено"), "Finished" («Прочитано"), "None"
+"Reading" («Читаю»), "Saved" («Отложено»), "Finished" («Прочитано»), "None"
 (удалить из библиотеки). Не более 100 id за запрос (400 иначе).
 ]]
 function AuthorTodayClient:setLibraryState(work_ids, state)
