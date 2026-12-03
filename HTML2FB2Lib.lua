@@ -16,7 +16,7 @@ local HTML2FB2Lib = { VERSION = "0.12.2-lua" }
 local function escape(value)
     value = tostring(value or "")
     return value:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
-        :gsub("\"", "&quot;"):gsub("'", "&apos;")
+        :gsub('"', "&quot;"):gsub("'", "&apos;")
 end
 
 -- По 3 байта за шаг, 6-битные группы — через предвычисленные 2-символьные пары
