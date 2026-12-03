@@ -867,4 +867,91 @@ function AuthorTodayClient:downloadImage(url)
     }
 end
 
+-- ------------------------------------------------------------------
+-- Статус чтения (мобильный API)
+-- ------------------------------------------------------------------
+
+--[[
+Ставит книги на полку — «статус чтения» в терминах сайта (WorkInLibraryState):
+"Reading" («Читаю"), "Saved" («Отложено"), "Finished" («Прочитано"), "None"
+(удалить из библиотеки). Не более 100 id за запрос (400 иначе).
+]]
+function AuthorTodayClient:setLibraryState(work_ids, state)
+    local ids = {}
+    for _, id in ipairs(work_ids or {}) do
+        local number = tonumber(id)
+        if number then ids[#ids + 1] = number end
+    end
+    if #ids == 0 then return { ok = false, error = "Нет id книг" } end
+    if #ids > 100 then return { ok = false, error = "Не более 100 id за запрос" } end
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then return prepared end
+    local result = self:_fetchBody({
+        url = self.API .. "/v1/account/update-library-state",
+        method = "POST",
+        headers = self:apiHeaders(),
+        body = ATUtils.json.encode({ workIds = ids, state = state }),
+    })
+    if not result.ok then
+        return { ok = false, status = result.status,
+            error = "Не удалось изменить полку (HTTP " .. tostring(result.status) .. ")" }
+    end
+    return { ok = true }
+end
+
+--[[
+Прогресс чтения с сервера — только книги, читавшиеся после lastSyncTime (ISO UTC).
+Возвращает { ok, progress = { [workId] = { chapterId, chapterProgress (%), lastReadTime } } }.
+При синхронизации библиотеки те же поля (inLibraryState, lastReadTime,
+lastChapterProgress) уже приходят в user-library-diff — этот метод для случаев,
+когда нужна только позиция без полного списка.
+]]
+function AuthorTodayClient:getReadingProgress(last_sync_iso)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then return prepared end
+    local result = self:getJSON(string.format("%s/v1/account/reading-progress?lastSyncTime=%s",
+        self.API, last_sync_iso or "2000-01-01T00:00:00Z"), self:apiHeaders())
+    if not result.ok then
+        -- 403 InvalidLocalTime — часы устройства опережают серверные
+        return { ok = false, error = result.error or "Не удалось получить прогресс чтения" }
+    end
+    local progress = {}
+    for _, item in ipairs(type(result.data) == "table" and result.data or {}) do
+        if type(item) == "table" and item.workId ~= nil then
+            progress[tostring(item.workId)] = {
+                chapterId = item.chapterId,
+                chapterProgress = tonumber(item.chapterProgress),
+                lastReadTime = item.lastReadTime,
+            }
+        end
+    end
+    return { ok = true, progress = progress }
+end
+
+--[[
+Отправляет позицию чтения книги (POST /v1/reader/update-progress).
+work_progress — доля 0..1 по формуле сервера (сумма длин прочитанных частей к
+сумме длин всех частей); chapter_progress — проценты 0..100, как в ответе
+reading-progress (единица в запросе документацией не указана).
+]]
+function AuthorTodayClient:updateProgress(work_id, chapter_id, work_progress, chapter_progress)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then return prepared end
+    local result = self:_fetchBody({
+        url = self.API .. "/v1/reader/update-progress",
+        method = "POST",
+        headers = self:apiHeaders(),
+        body = ATUtils.json.encode({
+            workId = tonumber(work_id),
+            chapterId = tonumber(chapter_id),
+            workProgress = work_progress,
+            chapterProgress = chapter_progress,
+        }),
+    })
+    if not result.ok then
+        return { ok = false, error = "Не удалось отправить прогресс (HTTP " .. tostring(result.status) .. ")" }
+    end
+    return { ok = true }
+end
+
 return AuthorTodayClient

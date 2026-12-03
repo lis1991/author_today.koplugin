@@ -51,6 +51,7 @@ local AuthorTodayStorage = {
         add_cover = true,            -- глобально качать обложку
         add_images = false,          -- глобально качать картинки в главах
         autosync = false,            -- автосинхронизация при старте KOReader
+        push_reading_status = true,  -- отправлять позицию/полку чтения на сервер при синхронизации
         request_delay = 0.8,         -- пауза между HTTP-запросами, сек
         download_folder = nil,       -- вычисляется лениво (см. getDownloadFolder)
         works = {},                  -- манифест скачанных книг
@@ -177,6 +178,28 @@ function AuthorTodayStorage:getDownloadFolder()
         end
     end
     return folder
+end
+
+--[[
+Позиция чтения файла в KOReader — из sidecar-настроек документа (DocSettings:
+{koreader}/settings/… или <book>.sdr), сам документ не открывается и не меняется.
+Возвращает { percent = 0..1, pages?, last_page? } или nil, если файл ещё не
+открывали / sidecar нет / KOReader-модуль недоступен (тесты).
+percent_finished сохраняет ReaderView при каждом обновлении позиции.
+]]
+function AuthorTodayStorage:readLocalProgress(path)
+    if type(path) ~= "string" or path == "" then return nil end
+    local ok, DocSettings = pcall(require, "docsettings")
+    if not ok or type(DocSettings) ~= "table" or type(DocSettings.open) ~= "function" then
+        return nil
+    end
+    local ok_open, settings = pcall(DocSettings.open, DocSettings, path)
+    if not ok_open or type(settings) ~= "table" then return nil end
+    local ok_read, percent = pcall(settings.readSetting, settings, "percent_finished")
+    if not ok_read or type(percent) ~= "number" then return nil end
+    local _, pages = pcall(settings.readSetting, settings, "doc_pages")
+    local _, last_page = pcall(settings.readSetting, settings, "last_page")
+    return { percent = percent, pages = tonumber(pages), last_page = tonumber(last_page) }
 end
 
 -- ------------------------------------------------------------------
