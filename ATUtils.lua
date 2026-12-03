@@ -21,6 +21,10 @@ ATUtils.lua — чистая логика плагина author_today.koplugin (
   - crc32                     — zlib-crc32 для meta.json кеша глав
   - sortWorks / workMatchesQuery — сортировки (6 режимов, направление
                                 asc/desc) и единый поиск
+  - chapterForProgress        — глава по позиции чтения (доля 0..1) для
+                                отправки статуса на сервер
+  - progressForChapter        — обратное: доля книги (0..1) по позиции сервера
+                                (id главы + %) для принятия позиции с сервера
   - safeFilename / lower / trim / chapterCachePath — мелкие помощники
 
 Расшифровка: сервер отдаёт текст главы посимвольно (по UTF-16 единицам)
@@ -367,13 +371,30 @@ decryptText из AuthorTodayExtractor (JS):
 
 Аргумент text — UTF-8 строка, полученная после JSON-декодирования ответа
 /reader/{workId}/chapter?id=...  (поле data.text).
+
+Сервер кодирует каждую UTF-16 единицу отдельным \uXXXX (стиль .NET
+JavaScriptSerializer — см. fixture chapter_encrypted.json). JSON-декодер
+при этом собирает \uD83D\uDE00 в одну кодовую точку, хотя для зашифрованного
+текста это две РАЗНЫЕ единицы с двумя байтами ключа: без обратного
+разворачивания ключ «съезжает» и портит всю главу после первого эмодзи
+(«Привет 😀 мир» → «Привет 𧹑 Ѫѥь»). Поэтому кодовые точки > 0xFFFF перед
+XOR снова раскладываются в пару суррогатов — как в исходной строке JS.
 ]]
 function ATUtils.decryptChapterText(text, secret, userId)
     if type(text) ~= "string" or text == "" then return "" end
     local key = tostring(secret or ""):reverse() .. "@_@" .. tostring(userId or "")
     if #key == 0 then error("decryptChapterText: пустой ключ расшифровки") end
 
-    local units = ATUtils.utf8_decode(text)
+    local units = {}
+    for _, cp in ipairs(ATUtils.utf8_decode(text)) do
+        if cp >= 0x10000 then
+            local value = cp - 0x10000
+            units[#units + 1] = 0xD800 + math.floor(value / 0x400)
+            units[#units + 1] = 0xDC00 + value % 0x400
+        else
+            units[#units + 1] = cp
+        end
+    end
     local klen = #key
     local key_bytes = {}
     for i = 1, klen do key_bytes[i] = key:byte(i) end
@@ -463,7 +484,17 @@ local extractJSField = ATUtils.extractJSField
 
 -- Декодирует JS/JSON строку без внешних кавычек (\uXXXX, \n, \" и т.п.).
 function ATUtils.decodeJSString(s)
-    local result = s:gsub("\\u(%x%x%x%x)", function(hex)
+    -- сначала пары суррогатов: \uD83D\uDE00 -> один эмодзи в названии книги
+    -- на странице /reader/{id}; по одному они дали бы два суррогата (CESU-8,
+    -- невалидный UTF-8) и «битое» имя файла
+    local result = s:gsub("\\u(%x%x%x%x)\\u(%x%x%x%x)", function(high, low)
+        local hi, lo = tonumber(high, 16), tonumber(low, 16)
+        if hi >= 0xD800 and hi <= 0xDBFF and lo >= 0xDC00 and lo <= 0xDFFF then
+            return ATUtils.utf8_char(0x10000 + (hi - 0xD800) * 0x400 + (lo - 0xDC00)) or ""
+        end
+        return ATUtils.utf8_char(hi) .. "\\u" .. low
+    end)
+    result = result:gsub("\\u(%x%x%x%x)", function(hex)
         return ATUtils.utf8_char(tonumber(hex, 16)) or ""
     end)
     local map = { n = "\n", t = "\t", r = "\r", b = "\b", f = "\f", ['"'] = '"', ["'"] = "'", ["\\"] = "\\" }
@@ -744,6 +775,77 @@ function ATUtils.workMatchesQuery(work, query_lower)
 end
 
 ---------------------------------------------------------------
+-- Позиция чтения → глава (для отправки прогресса на сервер)
+---------------------------------------------------------------
+
+--[[
+Находит главу, в которой находится позиция percent (доля 0..1), по длинам
+глав textLength — та же величина, из которой сервер считает WorkProgress
+(sum(прочитанных частей) / sum(всех частей)). Черновики и недоступные главы
+не учитываются. Возвращает индекс главы в списке и прогресс внутри главы
+в % (0..100); nil, если позицию определить нельзя (нет глав или все длины 0).
+]]
+function ATUtils.chapterForProgress(chapters, percent)
+    percent = tonumber(percent)
+    if type(chapters) ~= "table" or #chapters == 0 or not percent or percent < 0 then return nil end
+    local lengths, total = {}, 0
+    for index, chapter in ipairs(chapters) do
+        local length = 0
+        if type(chapter) == "table" and not (chapter.isDraft == true or chapter.isAvailable == false) then
+            length = tonumber(chapter.textLength) or 0
+        end
+        lengths[index] = length
+        total = total + length
+    end
+    if total <= 0 then return nil end
+    local target = math.min(percent, 1) * total
+    local before = 0
+    for index, length in ipairs(lengths) do
+        if length > 0 then
+            if target < before + length then
+                return index, (target - before) / length * 100
+            end
+            before = before + length
+        end
+    end
+    -- позиция в самом конце (percent >= 1): последняя глава с текстом
+    for index = #lengths, 1, -1 do
+        if lengths[index] > 0 then return index, 100 end
+    end
+    return nil
+end
+
+--[[
+Обратная задача: позиция на сервере (id главы + проценты внутри главы, как в
+user-library-diff / reading-progress) → доля книги 0..1. Знаменатель тот же,
+что и у сервера (сумма textLength всех не-черновых глав), поэтому значение
+совпадает с WorkProgress и пригодно для percent_finished в KOReader.
+Возвращает nil, если главы нет в списке, она черновик/недоступна или все длины 0.
+]]
+function ATUtils.progressForChapter(chapters, chapter_id, chapter_percent)
+    chapter_id = tonumber(chapter_id)
+    if type(chapters) ~= "table" or #chapters == 0 or not chapter_id then return nil end
+    local lengths, total, target_index = {}, 0, nil
+    for index, chapter in ipairs(chapters) do
+        local length = 0
+        if type(chapter) == "table" and not (chapter.isDraft == true or chapter.isAvailable == false) then
+            length = tonumber(chapter.textLength) or 0
+        end
+        lengths[index] = length
+        total = total + length
+        if type(chapter) == "table" and tonumber(chapter.id) == chapter_id then
+            target_index = index
+        end
+    end
+    if total <= 0 or not target_index or lengths[target_index] <= 0 then return nil end
+    local before = 0
+    for index = 1, target_index - 1 do before = before + lengths[index] end
+    local percent = tonumber(chapter_percent) or 0
+    percent = math.min(math.max(percent, 0), 100)
+    return (before + lengths[target_index] * percent / 100) / total
+end
+
+---------------------------------------------------------------
 -- Прочее
 ---------------------------------------------------------------
 
@@ -778,18 +880,45 @@ end
 (UTC), поэтому для сортировки достаточно согласованного сравнения чисел:
 строковое сравнение ошибается на дробях разной длины внутри одной секунды.
 Возвращает nil для пустых/нечитаемых значений.
+
+Суффикс часового пояса учитывается: «Z» (+дробные секунды) и «±HH:MM» дают
+НАСТОЯЩЕЕ мгновение (истинный epoch) — иначе сравнение «серверное время против
+os.time()» сдвигалось на offset часового пояса устройства: прочитанное на сайте
+всегда выглядело «свежее» локального чтения (или наоборот, в зависимости от
+знака offset). Даты без суффикса остаются «локальными» (как раньше); их
+сравнение между собой от этого не меняется.
 ]]
 function ATUtils.parseIsoDate(value)
     if type(value) ~= "string" then return nil end
-    local y, m, d, H, M, S = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)")
+    local y, m, d, H, M, S, tail = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$")
     if not y then
         -- дата без времени («2024-01-01») — полночь
-        y, m, d = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)")
+        y, m, d, tail = value:match("^(%d%d%d%d)-(%d%d)-(%d%d)(.*)$")
+        if not y then return nil end
         H, M, S = "00", "00", "00"
     end
-    if not y then return nil end
-    return os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d),
+    -- убрать дробные секунды, определить суффикс пояса
+    tail = (tail or ""):gsub("^%.%d+", "")
+    local suffix_offset = 0
+    local has_suffix = false
+    if tail == "Z" or tail == "z" then
+        has_suffix = true
+    else
+        local sign, oh, om = tail:match("^([%+%-])(%d%d):?(%d%d)")
+        if sign then
+            has_suffix = true
+            suffix_offset = (tonumber(oh) * 3600 + tonumber(om) * 60) * (sign == "-" and -1 or 1)
+        end
+    end
+    local epoch = os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d),
         hour = tonumber(H), min = tonumber(M), sec = tonumber(S), isdst = false })
+    if not has_suffix then return epoch end
+    -- os.time() прочёл компоненты как ЛОКАЛЬНОЕ время; на самом деле это UTC
+    -- (или локальное время пояса ±HH:MM). Истинный epoch = прочитанное минус
+    -- смещение устройства (и минус смещение суффикса).
+    local now = os.time()
+    local utc_offset = os.time(os.date("!*t", now)) - now
+    return epoch - utc_offset - suffix_offset
 end
 
 --[[

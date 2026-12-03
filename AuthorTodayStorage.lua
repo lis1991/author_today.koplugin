@@ -51,6 +51,7 @@ local AuthorTodayStorage = {
         add_cover = true,            -- глобально качать обложку
         add_images = false,          -- глобально качать картинки в главах
         autosync = false,            -- автосинхронизация при старте KOReader
+        push_reading_status = true,  -- отправлять позицию/полку чтения на сервер при синхронизации
         request_delay = 0.8,         -- пауза между HTTP-запросами, сек
         download_folder = nil,       -- вычисляется лениво (см. getDownloadFolder)
         works = {},                  -- манифест скачанных книг
@@ -89,10 +90,20 @@ function AuthorTodayStorage:read(key, default)
 end
 
 function AuthorTodayStorage:write(key, value)
-    local settings = self:open()
-    settings:saveSetting(key, value)
-    settings:flush()
+    self:saveSetting(key, value)
+    self:flush()
     logger.dbg("author_today.koplugin: setting saved:", key)
+end
+
+-- Теми же данными, но без записи файла: flush() перезаписывает ВЕСЬ файл
+-- настроек (вместе с library_cache на сотни/тысячи книг) — в цикле синхронизации
+-- это мегабайты на каждую книгу. Вызывающий код сбрасывает файл один раз в конце.
+function AuthorTodayStorage:saveSetting(key, value)
+    self:open():saveSetting(key, value)
+end
+
+function AuthorTodayStorage:flush()
+    self:open():flush()
 end
 
 -- ------------------------------------------------------------------
@@ -104,10 +115,11 @@ function AuthorTodayStorage:getWork(work_id)
     return works[tostring(work_id)]
 end
 
-function AuthorTodayStorage:saveWork(work)
+-- no_flush = true — не писать файл настроек (пакетная запись в syncWorksList).
+function AuthorTodayStorage:saveWork(work, no_flush)
     local works = self:read("works") or {}
     works[tostring(work.id)] = work
-    self:write("works", works)
+    if no_flush then self:saveSetting("works", works) else self:write("works", works) end
 end
 
 function AuthorTodayStorage:removeWork(work_id)
@@ -166,6 +178,88 @@ function AuthorTodayStorage:getDownloadFolder()
         end
     end
     return folder
+end
+
+--[[
+Позиция чтения файла в KOReader — из sidecar-настроек документа (DocSettings:
+{koreader}/settings/… или <book>.sdr), сам документ не открывается и не меняется.
+Возвращает { percent = 0..1, pages?, last_page? } или nil, если файл ещё не
+открывали / sidecar нет / KOReader-модуль недоступен (тесты).
+percent_finished сохраняет ReaderView при каждом обновлении позиции.
+]]
+function AuthorTodayStorage:readLocalProgress(path)
+    if type(path) ~= "string" or path == "" then return nil end
+    local ok, DocSettings = pcall(require, "docsettings")
+    if not ok or type(DocSettings) ~= "table" or type(DocSettings.open) ~= "function" then
+        return nil
+    end
+    local ok_open, settings = pcall(DocSettings.open, DocSettings, path)
+    if not ok_open or type(settings) ~= "table" then return nil end
+    local ok_read, percent = pcall(settings.readSetting, settings, "percent_finished")
+    if not ok_read or type(percent) ~= "number" then return nil end
+    local _, pages = pcall(settings.readSetting, settings, "doc_pages")
+    local _, last_page = pcall(settings.readSetting, settings, "last_page")
+    return { percent = percent, pages = tonumber(pages), last_page = tonumber(last_page) }
+end
+
+--[[
+Когда позицию меняли в последний раз — время изменения sidecar-файла (os.time).
+Это честный «локальный» штамп для правила «самый свежий»: KOReader перезаписывает
+sidecar при каждом закрытии книги/обновлении позиции, документ не открывается.
+Даже простое «открыл и закрыл» обновляет штамп, но лишнюю отправку удерживает
+правило «процент должен измениться» — см. syncReadingStatus в main.lua.
+]]
+function AuthorTodayStorage:localProgressTimestamp(path)
+    if type(path) ~= "string" or path == "" then return nil end
+    local ok, DocSettings = pcall(require, "docsettings")
+    if not ok or type(DocSettings) ~= "table"
+        or type(DocSettings.findSidecarFile) ~= "function" then
+        return nil
+    end
+    local ok_file, sidecar = pcall(DocSettings.findSidecarFile, DocSettings, path)
+    if not ok_file or type(sidecar) ~= "string" then return nil end
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok_lfs or type(lfs) ~= "table" then return nil end
+    local ok_attr, mtime = pcall(lfs.attributes, sidecar, "modification")
+    if not ok_attr or type(mtime) ~= "number" then return nil end
+    return mtime
+end
+
+--[[
+Принять позицию с сервера: записать её в sidecar книги. Сам файл книги не
+открывается и не меняется — lossless. Пишем:
+  - percent_finished — доля 0..1 (статистика, статус книги, вёрстка не трогается);
+  - last_percent     — тот же 0..1; это путь восстановления позиции CRE-документов
+                       (FB2), когда last_xpointer отсутствует (см. ReaderRolling:
+                       onReadSettings). Xpointer офлайн построить нельзя, поэтому
+                       точный путь — через проценты: crengine прыгнет на ближайшую
+                       позицию, при закрытии книги сохранит точный last_xpointer
+                       и сам удалит устаревший last_percent;
+  - last_xpointer    — удаляем, иначе KOReader восстановил бы СТАРУЮ позицию,
+                       а не серверную.
+Возвращает true при успехе, nil при неудаче (нет KOReader-модулей — тесты).
+]]
+function AuthorTodayStorage:writeLocalProgress(path, fraction)
+    if type(path) ~= "string" or path == "" then return nil end
+    fraction = tonumber(fraction)
+    if not fraction or fraction < 0 or fraction > 1 then return nil end
+    local ok, DocSettings = pcall(require, "docsettings")
+    if not ok or type(DocSettings) ~= "table" or type(DocSettings.open) ~= "function" then
+        return nil
+    end
+    local ok_open, settings = pcall(DocSettings.open, DocSettings, path)
+    if not ok_open or type(settings) ~= "table"
+        or type(settings.saveSetting) ~= "function" then
+        return nil
+    end
+    local ok_write = pcall(function()
+        settings:saveSetting("percent_finished", fraction)
+        settings:saveSetting("last_percent", fraction)
+        if settings.delSetting then settings:delSetting("last_xpointer") end
+        settings:flush()
+    end)
+    if not ok_write then return nil end
+    return true
 end
 
 -- ------------------------------------------------------------------

@@ -680,6 +680,8 @@ function AuthorToday:syncWorksList(works)
                 (lib_work.title or tostring(lib_work.id)) .. ": " .. (err or "?")
         end
     end
+    -- манифест писался без flush (см. Storage:saveWork): сбрасываем файл один раз
+    Storage:flush()
     return stats, failed_titles
 end
 
@@ -1243,6 +1245,10 @@ function AuthorToday:buildLibraryBookRow(view, selected)
     local shelf = shelfShortLabel(view.inLibraryState)
     if shelf then suffix = suffix .. " • " .. shelf end
     if view.isFinished == false then suffix = suffix .. " • онгоинг" end
+    local server_progress = tonumber(view.lastChapterProgress)
+    if server_progress and server_progress > 0 then
+        suffix = suffix .. " • сервер: " .. math.floor(server_progress) .. "%"
+    end
     local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
     if updated then suffix = suffix .. " • обн. " .. updated end
     return {
@@ -1304,6 +1310,11 @@ function AuthorToday:buildLibraryWorkItems(lib_work)
     if added then info_lines[#info_lines + 1] = T(_("В библиотеке с %1"), added) end
     local last_read = formatIsoDate(view.lastReadTime)
     if last_read then info_lines[#info_lines + 1] = T(_("Последнее чтение: %1"), last_read) end
+    -- прогресс с сервера (lastChapterProgress из user-library-diff, в %)
+    local server_progress = tonumber(view.lastChapterProgress)
+    if server_progress and server_progress > 0 then
+        info_lines[#info_lines + 1] = T(_("Прогресс на сервере: %1%"), math.floor(server_progress))
+    end
     items[#items + 1] = infoItem(#info_lines > 0 and table.concat(info_lines, "\n")
         or _("Подробные данные появятся после обновления списка с сервера."))
 
@@ -1690,6 +1701,14 @@ function AuthorToday:buildSettingsItems()
             end,
         },
         {
+            text = T(_("Синхронизировать статус чтения (позиция и полка, обе стороны): %1"),
+                Storage:read("push_reading_status") and _("вкл") or _("выкл")),
+            callback = function()
+                Storage:write("push_reading_status", not Storage:read("push_reading_status"))
+                self:refreshMenu()
+            end,
+        },
+        {
             text = T(_("Папка загрузки: %1"), Storage:getDownloadFolder()),
             callback = function()
                 self:editDownloadFolder()
@@ -1704,6 +1723,7 @@ function AuthorToday:buildSettingsItems()
     }) do
         items[#items + 1] = item
     end
+
     return items
 end
 
@@ -1937,6 +1957,118 @@ end
 -- ------------------------------------------------------------------
 
 --[[
+Двусторонняя синхронизация статуса чтения скачанной книги при синхронизации,
+правило «самый свежий» (latest-wins):
+
+ПОДСЕКЦИЯ 1. Сервер новее → принять позицию с сервера (сервер → книга).
+  На сайте/в приложении читали позже, чем на устройстве (lastReadTime из
+  user-library-diff позже sidecar-штампа, или книга здесь ещё не открывалась):
+  серверная позиция (lastChapterId + lastChapterProgress) записывается в
+  sidecar книги — Storage:writeLocalProgress — и при следующем открытии книга
+  продолжится с места сервера. Файл книги не меняется, lossless. Книга,
+  открытая прямо сейчас (ReaderUI.instance), не трогается: KOReader перезапишет
+  sidecar своим состоянием при закрытии — усыновление бессмысленно и опасно.
+
+ПОДСЕКЦИЯ 2. Локаль новее → отправить статус на сервер (книга → сервер):
+  позицию (POST /v1/reader/update-progress) и полку (update-library-state):
+  «Читаю», если книга начата, «Прочитано», если дочитана (≥ 98%). Полка двигается
+  только вперёд: «Прочитано» никогда не откатывается, полка, выбранная на сайте,
+  не перезаписывается без реального прогресса чтения.
+
+Позиция берётся из sidecar-настроек KOReader для FB2-файла (DocSettings,
+percent_finished) — сам файл книги не открывается и не меняется. Глава — по
+суммарной длине глав textLength (та же формула, что у сервера для WorkProgress),
+поэтому запрос не требует открытого ReaderUI. Штампы сравниваются как истинные
+epoch (parseIsoDate учитывает суффикс «Z»), с допуском ±60 сек на расхождение
+часов устройства и сервера.
+
+Изменённость позиции: доля сравнивается с прошлой записью в манифесте
+(pushed_percent) — без реального чтения ни отправки, ни перезаписи sidecar.
+
+Ошибки не фатальны: книга уже скачана. Возвращает запись для манифеста
+{ percent = доля, at = epoch момента, который записан } или nil (тогда в
+манифесте остаются прежние pushed_percent/pushed_at).
+]]
+function AuthorToday:syncReadingStatus(work_id, details, path, current_state, prev_entry, lib_work)
+    if not Storage:read("push_reading_status") then return nil end
+    local chapters = details.chapters or {}
+    local pushed_before = prev_entry and tonumber(prev_entry.pushed_percent) or nil
+    local pushed_at = prev_entry and tonumber(prev_entry.pushed_at) or nil
+
+    local server_read_time = lib_work and lib_work.lastReadTime
+        and ATUtils.parseIsoDate(lib_work.lastReadTime) or nil
+    local server_fraction = lib_work and lib_work.lastChapterId ~= nil
+        and ATUtils.progressForChapter(chapters, lib_work.lastChapterId,
+            lib_work.lastChapterProgress) or nil
+
+    local progress = Storage:readLocalProgress(path)
+    local local_fraction = progress and tonumber(progress.percent)
+    local local_time = Storage:localProgressTimestamp(path)
+
+    -- -------------------------------------------------------------
+    -- 1. Сервер новее: усыновляем его позицию
+    -- -------------------------------------------------------------
+    if server_fraction and server_read_time then
+        local local_newer
+        if local_time then
+            local_newer = local_time + 60 >= server_read_time
+        elseif pushed_at then
+            local_newer = pushed_at + 60 >= server_read_time
+        else
+            local_newer = local_fraction ~= nil
+        end
+        local same_position = local_fraction ~= nil
+            and math.abs(server_fraction - math.min(local_fraction, 1)) <= 0.005
+        if not local_newer and not same_position and not self:_bookIsOpen()
+            and Storage:writeLocalProgress(path, server_fraction) then
+            return { percent = server_fraction, at = server_read_time }
+        end
+    end
+
+    -- -------------------------------------------------------------
+    -- 2. Локаль новее: отправляем позицию и полку
+    -- -------------------------------------------------------------
+    if not local_fraction or local_fraction <= 0 then return nil end
+    local percent = math.min(local_fraction, 1)
+
+    local local_newer
+    if local_time and server_read_time then
+        local_newer = local_time + 60 >= server_read_time
+    elseif server_read_time then
+        -- штампа sidecar нет (нет KOReader-модуля) — сверяемся с прошлой отправкой
+        local_newer = not pushed_at or pushed_at + 60 >= server_read_time
+    else
+        local_newer = true
+    end
+    if not local_newer then return nil end
+
+    if pushed_before and math.abs(percent - pushed_before) < 0.005 then
+        return nil -- локально с прошлой отправки ничего не читали
+    end
+
+    local index, chapter_percent = ATUtils.chapterForProgress(chapters, percent)
+    local chapter = index and chapters[index]
+    if chapter then
+        Client:updateProgress(work_id, chapter.id, percent, chapter_percent or 0)
+    end
+    if percent >= 0.98 then
+        if current_state ~= "Finished" then
+            Client:setLibraryState({ work_id }, "Finished")
+        end
+    elseif current_state ~= "Reading" and current_state ~= "Finished" then
+        Client:setLibraryState({ work_id }, "Reading")
+    end
+    return { percent = percent, at = os.time() }
+end
+
+-- Книга открыта прямо сейчас? Усыновлять серверную позицию нельзя: KOReader
+-- держит состояние в памяти и перезапишет sidecar при закрытии.
+function AuthorToday:_bookIsOpen()
+    local ok, ReaderUI = pcall(require, "apps/reader/readerui")
+    return ok and type(ReaderUI) == "table" and ReaderUI.instance ~= nil
+end
+
+--[[
 Синхронизирует одну книгу из библиотеки. Возвращает ok, err.
 Запись о книге в манифесте создаётся/обновляется.
 
@@ -2022,16 +2154,28 @@ function AuthorToday:syncOneWork(lib_work, stats)
                 pcall(os.remove, prev_entry.path)
             end
             if Storage:writeFile(path, server_fb2.data) then
+                -- книга стала серверной: локальный кеш глав (если был) больше
+                -- не используется — удаляем, иначе он лежит мёртвым грузом в
+                -- {data}/cache/author_today/{id} до явного удаления книги
+                if prev_entry and not prev_entry.server_built then
+                    Storage:removeWorkCache(work_id)
+                end
+                local current_state = lib_work.inLibraryState
+                    or (prev_entry and prev_entry.in_library_state)
+                local pushed = self:syncReadingStatus(work_id, details, path,
+                    current_state, prev_entry, lib_work)
                 Storage:saveWork({
                     id = work_id,
                     title = meta.title,
                     author = meta.author,
                     path = path,
-                    in_library_state = lib_work.inLibraryState
-                        or (prev_entry and prev_entry.in_library_state),
+                    in_library_state = current_state,
                     last_sync = os.time(),
                     chapters = {},          -- главы собраны сервером, локального кеша нет
                     server_built = true,
+                    pushed_percent = pushed and pushed.percent
+                        or (prev_entry and prev_entry.pushed_percent),
+                    pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
                     work_form = details.workForm,
                     series_title = details.seriesTitle,
                     series_order = details.seriesOrder,
@@ -2039,7 +2183,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     genre_ids = workGenreIds(details),
                     is_finished = details.isFinished,
                     last_update_time = details.lastUpdateTime or details.lastModificationTime,
-                })
+                }, true)
                 if stats then
                     if prev_entry then
                         stats.updated = stats.updated + 1
@@ -2109,6 +2253,17 @@ function AuthorToday:syncOneWork(lib_work, stats)
         end
     end
     Storage:saveWorkMeta(work_id, cached_meta)
+
+    -- убрать кеш глав, которых больше нет в книге (удалены автором/модерацией):
+    -- иначе файлы .html.cache живут в {cache}/{workId} бесконечно
+    local remote_ids = {}
+    for _, chapter in ipairs(chapters_remote) do remote_ids[tostring(chapter.id)] = true end
+    for _, entry in ipairs(Storage:listDir(cache_dir) or {}) do
+        local chapter_id = entry:match("^(%d+)%.html%.cache$")
+        if chapter_id and not remote_ids[chapter_id] then
+            pcall(os.remove, cache_dir .. "/" .. entry)
+        end
+    end
 
     -- сборка FB2 из всего кеша (в порядке сервера)
     local chapters_for_fb2 = {}
@@ -2184,15 +2339,20 @@ function AuthorToday:syncOneWork(lib_work, stats)
         return false, "Не удалось записать файл " .. file_name
     end
 
+    local current_state = lib_work.inLibraryState
+        or (prev_entry and prev_entry.in_library_state)
+    local pushed = self:syncReadingStatus(work_id, details, path,
+        current_state, prev_entry, lib_work)
     local manifest_entry = {
         id = work_id,
         title = work.title,
         author = work.author,
         path = path,
-        in_library_state = lib_work.inLibraryState
-            or (prev_entry and prev_entry.in_library_state),
+        in_library_state = current_state,
         last_sync = os.time(),
         chapters = {},
+        pushed_percent = pushed and pushed.percent or (prev_entry and prev_entry.pushed_percent),
+        pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
         -- поля для фильтров и сортировок браузера библиотеки
         work_form = details.workForm,
         series_title = details.seriesTitle,
@@ -2208,7 +2368,7 @@ function AuthorToday:syncOneWork(lib_work, stats)
             title = chapter.title,
         }
     end
-    Storage:saveWork(manifest_entry)
+    Storage:saveWork(manifest_entry, true)
 
     if stats then
         local had_before = prev_entry ~= nil

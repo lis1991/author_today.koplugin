@@ -100,16 +100,28 @@ local function convertToPng(data, tmp_dir)
     if not ok_render or not rendered then return nil end
     bb = rendered
 
+    local frames = bb
     -- renderImageData без want_frames возвращает BlitBuffer; на всякий случай
-    -- поддержим и таблицу кадров (первый кадр)
-    if type(bb) == "table" and bb[1] then bb = bb[1] end
+    -- поддержим и таблицу кадров (все кадры потом освобождаем)
+    if type(bb) == "table" and bb[1] then frames = bb end
 
     local tmp_path = tostring(tmp_dir or "/tmp") .. "/author_today_conv.png"
     local ok_png = pcall(function()
         bb:writePNG(tmp_path)
     end)
-    if ok_png and bb.free then pcall(function() bb:free() end) end
-    if not ok_png then return nil end
+    -- BlitBuffer — ffi-память, GC её не собирает: освобождаем на любом исходе,
+    -- иначе при падении writePNG декодированная картинка остаётся в RAM навсегда
+    if type(frames) == "table" and frames[1] then
+        for _, frame in ipairs(frames) do
+            if type(frame) == "table" and frame.free then pcall(frame.free, frame) end
+        end
+    elseif type(frames) == "table" and frames.free then
+        pcall(frames.free, frames)
+    end
+    if not ok_png then
+        pcall(os.remove, tmp_path)
+        return nil
+    end
 
     local file = io.open(tmp_path, "rb")
     if not file then return nil end

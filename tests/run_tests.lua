@@ -102,6 +102,7 @@ local ATUtils = require("ATUtils")
 local ATHTMLParser = require("ATHTMLParser")
 local ATWebParse = require("ATWebParse")
 local ATImageConv = require("ATImageConv")
+local HTML2FB2Lib = require("HTML2FB2Lib")
 local Storage = require("AuthorTodayStorage")
 local FB2Builder = require("AuthorTodayFB2")
 
@@ -1145,6 +1146,487 @@ check("last_read без данных: сохраняется исходный п
 Storage:write("library_cache", nil)
 Storage:write("genres_cache", nil)
 Storage:write("selected_works", nil)
+
+-- ------------------------------------------------------------------
+
+group("Эмодзи и каомодзи — lossless (расшифровка, страница, FB2)")
+
+-- Сервер отдаёт КАЖДУЮ UTF-16 единицу как \uXXXX (стиль .NET JavaScriptSerializer,
+-- так закодирован fixture chapter_encrypted.json). JSON-декодер собирает
+-- \uD83D\uDE00 в одну кодовую точку — для зашифрованных единиц это ошибка:
+-- регрессия «Привет 😀 мир» → «Привет 𧹑 Ѫѥь» (ключ съезжает после эмодзи).
+local function utf16_units(s)
+    local units = {}
+    for _, cp in ipairs(ATUtils.utf8_decode(s)) do
+        if cp >= 0x10000 then
+            local v = cp - 0x10000
+            units[#units + 1] = 0xD800 + math.floor(v / 0x400)
+            units[#units + 1] = 0xDC00 + v % 0x400
+        else
+            units[#units + 1] = cp
+        end
+    end
+    return units
+end
+local function server_json_string(units)
+    local out = { '"' }
+    for _, u in ipairs(units) do
+        if u >= 0x20 and u < 0x7F then
+            local c = string.char(u)
+            if c == '"' or c == '\\' then out[#out + 1] = '\\' end
+            out[#out + 1] = c
+        else
+            out[#out + 1] = string.format("\\u%04x", u)
+        end
+    end
+    out[#out + 1] = '"'
+    return table.concat(out)
+end
+local function encrypt_like_server(plaintext, key)
+    local cipher = {}
+    for i, u in ipairs(utf16_units(plaintext)) do
+        cipher[i] = xor_u16(u, key:byte((i - 1) % #key + 1))
+    end
+    return server_json_string(cipher)
+end
+do
+    local secret, user = "7c6901af934b3d2a6bf48e33b11d5e31", "42737"
+    local key = secret:reverse() .. "@_@" .. user
+    local cases = {
+        "A😀B",
+        "Привет 😀 мир",
+        "каомодзи: (｡◕‿◕｡) ヽ(´▽`)/ ヾ(⌐■_■)ノ♪",
+        "семья 👨‍👩‍👧‍👦 и флаг 🇷🇺 и variation ❤️ и ❤",
+        "x😀y😀z",
+    }
+    for _, plain in ipairs(cases) do
+        local decoded = ATUtils.json.decode('{"data":{"text":' .. encrypt_like_server(plain, key) .. '}}')
+        local got = ATUtils.decryptChapterText(decoded.data.text, secret, user)
+        check("серверный \\uXXXX: «" .. plain .. "»", got == plain, got)
+    end
+end
+check("decodeJSString: пара суррогатов -> эмодзи",
+    ATUtils.decodeJSString("\\ud83d\\ude00") == "\240\159\152\128")
+check("decodeJSString: не-пара не склеивается",
+    ATUtils.decodeJSString("\\u0041\\u0042") == "AB")
+check("decodeJSString: одиночный BMP как раньше",
+    ATUtils.decodeJSString("\\u0419\\u0446") == "Йц")
+
+do
+    local emoji, heart_vs = "\240\159\152\128", "\226\157\164\239\184\143"
+    local zwj = "\240\159\145\168\226\128\141\240\159\145\169\226\128\141\240\159\145\167\226\128\141\240\159\145\169"
+    local kaomoji = "(｡◕‿◕｡) ヾ(⌐■_■)ノ♪"
+    local html = "<p>" .. emoji .. " " .. kaomoji .. " &#128512; &#x1F609; &amp; "
+        .. zwj .. " " .. heart_vs .. "<br/>конец</p>"
+    local doc = HTML2FB2Lib.Document.new({ title = "T " .. emoji, authors = { "A" } })
+    HTML2FB2Lib.Parser.new(doc):chapter("Гл " .. kaomoji, { childNodes = ATHTMLParser.parse(html) })
+    local xml = doc:to_string()
+    check("FB2: эмодзи и сущности &#128512;/&#x1F609; сохранены",
+        xml:find(emoji, 1, true) and xml:find("\240\159\152\137", 1, true))
+    check("FB2: каомодзи, ZWJ-цепочка, ❤️+VS16 сохранены",
+        xml:find(kaomoji, 1, true) and xml:find(zwj, 1, true) and xml:find(heart_vs, 1, true))
+    check("FB2: &amp; экранирован, <br/> -> empty-line",
+        xml:find("&amp;", 1, true) and xml:find("<empty-line/>", 1, true))
+    check("FB2: эмодзи в названии книги и главы",
+        xml:find("<book-title>T " .. emoji .. "</book-title>", 1, true)
+        and xml:find("<title><p>Гл " .. kaomoji .. "</p></title>", 1, true))
+    check("FB2: нет CESU-8 (невалидного UTF-8)",
+        xml:find("\237\160[\128-\191]", 1) == nil and xml:find("\237\176[\128-\191]", 1) == nil)
+end
+
+group("Статус чтения: глава по позиции (textLength)")
+
+do
+    local chapters = {
+        { id = 1, textLength = 1000 },                 -- 0..1000
+        { id = 2, textLength = 3000, isDraft = true },  -- черновик не считается
+        { id = 3, textLength = 1000 },                 -- 1000..2000
+        { id = 4, textLength = 2000 },                 -- 2000..4000
+        { id = 5, textLength = 500 },                  -- 4000..4500
+    }
+    local index, within = ATUtils.chapterForProgress(chapters, 0)
+    check("0% -> первая глава, 0%", index == 1 and within == 0, tostring(index) .. "/" .. tostring(within))
+    index, within = ATUtils.chapterForProgress(chapters, 0.1)  -- 450 -> глава 1, 45%
+    check("10% -> глава 1, 45%", index == 1 and math.abs(within - 45) < 0.01, tostring(index) .. "/" .. tostring(within))
+    index, within = ATUtils.chapterForProgress(chapters, 0.3)  -- 1350 -> глава 3, 35%
+    check("30% -> глава 3 (черновик пропущен), 35%", index == 3 and math.abs(within - 35) < 0.01)
+    index, within = ATUtils.chapterForProgress(chapters, 0.5)  -- 2250 -> глава 4, 12.5%
+    check("50% -> глава 4, 12.5%", index == 4 and math.abs(within - 12.5) < 0.01)
+    index, within = ATUtils.chapterForProgress(chapters, 1)
+    check("100% -> последняя глава, 100%", index == 5 and within == 100, tostring(index) .. "/" .. tostring(within))
+    index, within = ATUtils.chapterForProgress(chapters, 0.999)
+    check("99.9% -> последняя глава", index == 5)
+    check("без глав -> nil", ATUtils.chapterForProgress({}, 0.5) == nil)
+    check("все длины 0 -> nil", ATUtils.chapterForProgress({ { id = 1 } }, 0.5) == nil)
+    check("нет позиции -> nil", ATUtils.chapterForProgress(chapters, nil) == nil)
+    local ids = {}
+    for i, ch in ipairs(chapters) do ids[i] = ch.id end
+    check("список глав не изменён", table.concat(ids, ",") == "1,2,3,4,5")
+end
+
+group("Статус чтения: клиент, DocSettings, отправка при синхронизации")
+
+do
+    local Client = require("AuthorTodayClient")
+    local orig_fetch, orig_token, orig_json = Client._fetchBody, Client.ensureApiToken, Client.getJSON
+    local captured = {}
+    Client.ensureApiToken = function() return { ok = true } end
+    Client._fetchBody = function(_, opts)
+        captured[#captured + 1] = opts
+        return { ok = true, status = 200 }, ""
+    end
+
+    captured = {}
+    local result = Client:setLibraryState({ "12", "не-число", 7 }, "Finished")
+    local body = ATUtils.json.decode(captured[1].body)
+    check("setLibraryState: POST update-library-state, id числами, мусор отфильтрован",
+        result.ok and captured[1].url == Client.API .. "/v1/account/update-library-state"
+        and body.state == "Finished" and #body.workIds == 2 and body.workIds[1] == 12 and body.workIds[2] == 7,
+        captured[1].body)
+
+    captured = {}
+    local many = {}
+    for i = 1, 101 do many[i] = i end
+    result = Client:setLibraryState(many, "Reading")
+    check("setLibraryState: >100 id — отказ без запроса", not result.ok and #captured == 0, result.error)
+
+    captured = {}
+    result = Client:updateProgress("123", "45", 0.5, 20)
+    body = ATUtils.json.decode(captured[1].body)
+    check("updateProgress: POST reader/update-progress с позицией",
+        result.ok and captured[1].url == Client.API .. "/v1/reader/update-progress"
+        and body.workId == 123 and body.chapterId == 45 and body.workProgress == 0.5
+        and body.chapterProgress == 20, captured[1].body)
+
+    captured = {}
+    Client.getJSON = function(_, url)
+        captured[#captured + 1] = { url = url }
+        return { ok = true, data = {
+            { workId = 5, chapterId = 9, chapterProgress = "42.5", lastReadTime = "2026-01-01T00:00:00Z" },
+            { workId = 6, chapterId = nil, chapterProgress = nil, lastReadTime = nil },
+            "мусор",
+        } }
+    end
+    result = Client:getReadingProgress("2025-01-01T00:00:00Z")
+    check("getReadingProgress: lastSyncTime в URL, прогресс по workId",
+        result.ok and result.progress["5"].chapterProgress == 42.5
+        and result.progress["5"].chapterId == 9 and result.progress["6"] ~= nil
+        and captured[1].url:find("lastSyncTime=2025%-01%-01T00:00:00Z") ~= nil, captured[1].url)
+
+    Client._fetchBody, Client.ensureApiToken, Client.getJSON = orig_fetch, orig_token, orig_json
+end
+
+do
+    -- require кеширует модуль: сбрасываем package.loaded перед каждой заглушкой
+    local function use_docsettings(stub)
+        package.loaded["docsettings"] = nil
+        package.preload["docsettings"] = stub
+    end
+    use_docsettings(function()
+        local DocSettings = {}
+        function DocSettings:open(path)
+            return { readSetting = function(_, key)
+                return ({ percent_finished = 0.42, doc_pages = 300, last_page = 126 })[key]
+            end }
+        end
+        return DocSettings
+    end)
+    local progress = Storage:readLocalProgress("/books/test.fb2")
+    check("readLocalProgress: percent_finished/doc_pages/last_page из DocSettings",
+        progress and progress.percent == 0.42 and progress.pages == 300 and progress.last_page == 126)
+    use_docsettings(function()
+        local DocSettings = {}
+        function DocSettings:open() return { readSetting = function() return "не число" end } end
+        return DocSettings
+    end)
+    check("readLocalProgress: нечисловой процент -> nil", Storage:readLocalProgress("/x.fb2") == nil)
+    use_docsettings(nil)
+    check("readLocalProgress: без модуля -> nil", Storage:readLocalProgress("/x.fb2") == nil)
+end
+
+group("Статус чтения: parseIsoDate с поясом, progressForChapter, sidecar")
+
+-- «Z» теперь означает истинный epoch: os.date("!…", t) → parseIsoDate — тождество,
+-- поэтому сравнение «серверное время против os.time()» не зависит от часового
+-- пояса устройства (раньше сдвигалось на offset, и сайт всегда выглядел «свежее»).
+do
+    local ok_roundtrip = true
+    for _, t in ipairs({ 100000000, 1234567890, os.time() - 86400 * 400, os.time() + 86400 * 400 }) do
+        if ATUtils.parseIsoDate(os.date("!%Y-%m-%dT%H:%M:%SZ", t)) ~= t then ok_roundtrip = false end
+    end
+    check("parseIsoDate: «Z» — истинный epoch (круговой обход)", ok_roundtrip)
+    check("parseIsoDate: «+03:00» эквивалентен UTC минус 3 часа",
+        ATUtils.parseIsoDate("2026-01-01T13:00:00+03:00") == ATUtils.parseIsoDate("2026-01-01T10:00:00Z"))
+    check("parseIsoDate: «-05:00» эквивалентен UTC плюс 5 часов",
+        ATUtils.parseIsoDate("2026-01-01T05:00:00-05:00") == ATUtils.parseIsoDate("2026-01-01T10:00:00Z"))
+    check("parseIsoDate: дробные секунды проглатываются",
+        ATUtils.parseIsoDate("2026-01-01T10:00:00.123Z") == ATUtils.parseIsoDate("2026-01-01T10:00:00Z"))
+    check("parseIsoDate: дата без суффикса — «локальная» полночь",
+        ATUtils.parseIsoDate("2024-01-01")
+            == os.time({ year = 2024, month = 1, day = 1, hour = 0, min = 0, sec = 0, isdst = false }))
+end
+
+do
+    local chapters = {
+        { id = 1, textLength = 1000 },
+        { id = 2, textLength = 3000, isDraft = true },
+        { id = 3, textLength = 1000 },
+        { id = 4, textLength = 2000 },
+        { id = 5, textLength = 500 },
+    } -- всего 4500 «читаемых» знаков, черновик веса не даёт
+    local fraction = ATUtils.progressForChapter
+    check("глава 3 @ 0% -> 1000/4500", math.abs(fraction(chapters, 3, 0) - 1000 / 4500) < 1e-9)
+    check("глава 4 @ 50% -> 3000/4500 (строки вместо чисел)",
+        math.abs(fraction(chapters, "4", "50") - 3000 / 4500) < 1e-9)
+    check("глава 1 @ 100% -> 1000/4500", math.abs(fraction(chapters, 1, 100) - 1000 / 4500) < 1e-9)
+    check("глава 5 @ 100% -> конец книги", math.abs(fraction(chapters, 5, 100) - 1) < 1e-9)
+    check("глава-черновик -> nil", fraction(chapters, 2, 50) == nil)
+    check("чужая глава -> nil", fraction(chapters, 99, 50) == nil)
+    check("проценты зажимаются в 0..100",
+        fraction(chapters, 1, -5) == 0 and math.abs(fraction(chapters, 1, 150) - 1000 / 4500) < 1e-9)
+    check("нет id главы -> nil", fraction(chapters, nil, 50) == nil)
+    check("пустая книга -> nil", fraction({}, 1, 50) == nil)
+    local index, within = ATUtils.chapterForProgress(chapters, 0.3) -- глава 3, 35%
+    local back = fraction(chapters, chapters[index].id, within)
+    check("chapterForProgress/progressForChapter взаимно обратны", math.abs(back - 0.3) < 1e-9)
+end
+
+do
+    local saved, flushes = {}, 0
+    package.loaded["docsettings"] = nil
+    package.preload["docsettings"] = function()
+        local DocSettings = {}
+        function DocSettings.findSidecarFile(_, path)
+            return "/books/.test.fb2.sdr/metadata.fb2.lua"
+        end
+        function DocSettings:open(path)
+            return {
+                saveSetting = function(_, key, value) saved[#saved + 1] = { key, value } end,
+                delSetting = function(_, key) saved[#saved + 1] = { "del:" .. key } end,
+                flush = function() flushes = flushes + 1 end,
+            }
+        end
+        return DocSettings
+    end
+    package.loaded["libs/libkoreader-lfs"] = nil
+    package.preload["libs/libkoreader-lfs"] = function()
+        return { attributes = function(_, what)
+            return what == "modification" and 1700000000 or nil
+        end }
+    end
+    check("writeLocalProgress: percent_finished + last_percent, last_xpointer удалён, flush",
+        Storage:writeLocalProgress("/books/test.fb2", 0.37) == true and flushes == 1
+        and saved[1][1] == "percent_finished" and saved[1][2] == 0.37
+        and saved[2][1] == "last_percent" and saved[2][2] == 0.37
+        and saved[3][1] == "del:last_xpointer")
+    check("writeLocalProgress: доля вне 0..1 -> nil", Storage:writeLocalProgress("/x.fb2", 1.5) == nil)
+    check("localProgressTimestamp: mtime sidecar-файла",
+        Storage:localProgressTimestamp("/books/test.fb2") == 1700000000)
+    package.preload["docsettings"], package.preload["libs/libkoreader-lfs"] = nil, nil
+    package.loaded["docsettings"], package.loaded["libs/libkoreader-lfs"] = nil, nil
+    check("localProgressTimestamp: без модулей -> nil", Storage:localProgressTimestamp("/x.fb2") == nil)
+end
+
+-- ------------------------------------------------------------------
+-- Двусторонняя синхронизация статуса чтения (syncReadingStatus)
+-- ------------------------------------------------------------------
+
+do
+    local Client = require("AuthorTodayClient")
+    local orig_progress, orig_stamp = Storage.readLocalProgress, Storage.localProgressTimestamp
+    local orig_write, orig_push, orig_state =
+        Storage.writeLocalProgress, Client.updateProgress, Client.setLibraryState
+    local orig_open = plugin._bookIsOpen
+    local local_percent, local_time, written, calls, book_open = nil, nil, {}, {}, false
+    Storage.readLocalProgress = function(_, path) return local_percent and { percent = local_percent } or nil end
+    Storage.localProgressTimestamp = function() return local_time end
+    Storage.writeLocalProgress = function(_, path, fraction)
+        written[#written + 1] = { path, fraction }
+        return true
+    end
+    Client.updateProgress = function(_, work_id, chapter_id, work_progress, chapter_progress)
+        calls[#calls + 1] = { "progress", work_id, chapter_id, work_progress, chapter_progress }
+        return { ok = true }
+    end
+    Client.setLibraryState = function(_, ids, state)
+        calls[#calls + 1] = { "state", ids[1], state }
+        return { ok = true }
+    end
+    plugin._bookIsOpen = function() return book_open end
+
+    local details = { chapters = {
+        { id = 101, textLength = 1000 }, { id = 102, textLength = 3000 },
+    } } -- всего 4000: глава 101 = 0..25%, глава 102 @33.3333% = 50%, @73.3333% = 80%
+    local path = "/books/book (at1).fb2"
+    local iso_at = function(epoch) return os.date("!%Y-%m-%dT%H:%M:%SZ", epoch) end
+    local now = os.time()
+
+    Storage:write("push_reading_status", false)
+    local_percent = 0.5
+    check("статус выключен в настройках — ничего не происходит",
+        plugin:syncReadingStatus("1", details, path, "Saved", nil) == nil
+        and #calls == 0 and #written == 0)
+
+    Storage:write("push_reading_status", true)
+    calls = {}
+    local pushed = plugin:syncReadingStatus("1", details, path, "Saved", nil)
+    check("начатая книга: позиция + полка «Читаю», запись для манифеста",
+        pushed and math.abs(pushed.percent - 0.5) < 1e-9 and pushed.at > 0 and #calls == 2
+        and calls[1][1] == "progress" and calls[1][2] == "1" and calls[1][3] == 102
+        and calls[1][4] == 0.5 and math.abs(calls[1][5] - 33.33) < 0.01
+        and calls[2][1] == "state" and calls[2][2] == "1" and calls[2][3] == "Reading",
+        table.concat({ tostring(calls[1] and calls[1][3]), tostring(calls[2] and calls[2][3]) }, "/"))
+
+    calls = {}
+    pushed = plugin:syncReadingStatus("1", details, path, "Reading", { pushed_percent = 0.5 })
+    check("позиция не изменилась, полка та же — запросов нет",
+        pushed == nil and #calls == 0 and #written == 0)
+
+    calls = {}
+    local_percent = 0.99
+    pushed = plugin:syncReadingStatus("1", details, path, "Reading", { pushed_percent = 0.5 })
+    check("дочитана (99%): позиция (глава 102, 98.67%) + полка «Прочитано»",
+        pushed and pushed.percent == 0.99 and #calls == 2 and calls[2][3] == "Finished"
+        and calls[1][3] == 102 and math.abs(calls[1][5] - 98.67) < 0.01,
+        tostring(calls[1] and calls[1][5]))
+
+    calls = {}
+    pushed = plugin:syncReadingStatus("1", details, path, "Finished", { pushed_percent = 0.99 })
+    check("уже «Прочитано» и позиция та же — запросов нет",
+        pushed == nil and #calls == 0 and #written == 0)
+
+    calls = {}
+    local_percent = 0
+    check("книга не открывалась (0%) — ничего не шлём",
+        plugin:syncReadingStatus("1", details, path, "Saved", nil) == nil and #calls == 0)
+    local_percent = nil
+    check("нет sidecar — ничего не шлём",
+        plugin:syncReadingStatus("1", details, path, "Saved", nil) == nil and #calls == 0)
+
+    -- Подсекция 1: сервер новее — усыновляем его позицию, запросов нет
+    calls = {}
+    written = {}
+    local_percent = 0.8
+    local_time = now
+    pushed = plugin:syncReadingStatus("1", details, path, "Saved", { pushed_percent = 0.8 },
+        { lastReadTime = iso_at(now + 86400), lastChapterId = 102, lastChapterProgress = 33.3333 })
+    check("сервер читали позже: позиция принята в sidecar, запросов нет",
+        pushed and math.abs(pushed.percent - 0.5) < 0.001 and pushed.at == now + 86400
+        and #calls == 0 and #written == 1 and math.abs(written[1][2] - 0.5) < 0.001
+        and written[1][1] == path,
+        tostring(written[1] and written[1][2]))
+
+    calls = {}
+    written = {}
+    local_percent = nil
+    local_time = nil
+    pushed = plugin:syncReadingStatus("1", details, path, "Saved", nil,
+        { lastReadTime = iso_at(now - 86400), lastChapterId = 101, lastChapterProgress = 50 })
+    check("книга здесь не открывалась, сервер читал — усыновляем позицию",
+        pushed and math.abs(pushed.percent - 0.125) < 0.001 and pushed.at == now - 86400
+        and #calls == 0 and #written == 1)
+
+    calls = {}
+    written = {}
+    local_percent = 0.8
+    local_time = now
+    book_open = true
+    pushed = plugin:syncReadingStatus("1", details, path, "Saved", nil,
+        { lastReadTime = iso_at(now + 86400), lastChapterId = 102, lastChapterProgress = 50 })
+    check("книга открыта прямо сейчас — sidecar не трогаем, сервер не затираем",
+        pushed == nil and #calls == 0 and #written == 0)
+    book_open = false
+
+    calls = {}
+    written = {}
+    local_percent = 0.5 -- совпадает с серверной (глава 102 @ 33.3333% = 50%)
+    pushed = plugin:syncReadingStatus("1", details, path, "Saved", nil,
+        { lastReadTime = iso_at(now + 86400), lastChapterId = 102, lastChapterProgress = 33.3333 })
+    check("сервер новее, но позиция та же (±0.5%) — sidecar не переписываем",
+        pushed == nil and #calls == 0 and #written == 0)
+
+    calls = {}
+    written = {}
+    local_percent = 0.8
+    local_time = now + 2 * 86400 -- sidecar-штамп свежее сервера
+    pushed = plugin:syncReadingStatus("1", details, path, "Saved", { pushed_percent = 0.5 },
+        { lastReadTime = iso_at(now + 86400), lastChapterId = 102, lastChapterProgress = 50 })
+    check("sidecar-штамп новее сервера: усыновления нет, локаль отправляем",
+        pushed and pushed.percent == 0.8 and #calls == 2 and #written == 0)
+
+    -- усыновить не удалось (нет KOReader-модулей), локаль старше сервера:
+    -- СТАРУЮ позицию отправлять нельзя — затёрли бы свежую серверную
+    calls = {}
+    written = {}
+    Storage.writeLocalProgress = function() return nil end
+    local_time = now
+    pushed = plugin:syncReadingStatus("1", details, path, "Saved", { pushed_percent = 0.8 },
+        { lastReadTime = iso_at(now + 86400), lastChapterId = 102, lastChapterProgress = 50 })
+    check("усыновить не удалось, локаль старше — ничего не отправляем",
+        pushed == nil and #calls == 0 and #written == 0)
+    Storage.writeLocalProgress = function(_, path, fraction)
+        written[#written + 1] = { path, fraction }
+        return true
+    end
+
+    -- сервер новее по времени, но позиция совпадает с локальной — тихо
+    calls = {}
+    written = {}
+    local_time = now - 86400
+    pushed = plugin:syncReadingStatus("1", details, path, "Saved", { pushed_percent = 0.8 },
+        { lastReadTime = iso_at(now), lastChapterId = 102, lastChapterProgress = 73.3333 })
+    check("сервер новее по времени, позиция совпадает — тихо, без записи",
+        pushed == nil and #calls == 0 and #written == 0)
+
+    -- Подсекция 2: локаль новее — отправляем
+    calls = {}
+    local_time = nil
+    pushed = plugin:syncReadingStatus("1", details, path, "Saved",
+        { pushed_percent = 0.5, pushed_at = now - 86400 },
+        { lastReadTime = iso_at(now - 2 * 86400) })
+    check("локальная позиция свежее серверной — отправляем",
+        pushed and pushed.percent == 0.8 and #calls == 2 and calls[2][3] == "Reading")
+
+    calls = {}
+    local_percent = 0.5
+    pushed = plugin:syncReadingStatus("1", details, path, "Finished",
+        { pushed_percent = 0.3, pushed_at = now }, { lastReadTime = iso_at(now - 86400) })
+    check("перечитывание «Прочитанной»: позицию шлём, полку не откатываем",
+        pushed and pushed.percent == 0.5 and #calls == 1 and calls[1][1] == "progress")
+
+    calls = {}
+    local_percent = 0.3
+    pushed = plugin:syncReadingStatus("1", details, path, "Finished",
+        { pushed_percent = 0.99, pushed_at = now }, nil)
+    check("перечитывание «Прочитанной» с меньшего процента: позицию шлём, полку не откатываем",
+        pushed and pushed.percent == 0.3 and #calls == 1 and calls[1][1] == "progress")
+
+    Storage.readLocalProgress, Storage.localProgressTimestamp = orig_progress, orig_stamp
+    Storage.writeLocalProgress, Client.updateProgress, Client.setLibraryState =
+        orig_write, orig_push, orig_state
+    plugin._bookIsOpen = orig_open
+end
+
+-- Тумблер в настройках и приём прогресса с сервера (сводка и строка списка)
+do
+    local texts = {}
+    for _, item in ipairs(plugin:buildSettingsItems()) do texts[#texts + 1] = tostring(item.text) end
+    texts = table.concat(texts, "\n")
+    check("в настройках есть тумблер «Синхронизировать статус чтения»",
+        texts:find("Синхронизировать статус чтения (позиция и полка, обе стороны): вкл", 1, true) ~= nil, texts)
+
+    local view = { id = 777, title = "Книга", inLibraryState = "Reading",
+        lastReadTime = "2026-01-02T10:00:00Z", lastChapterProgress = 37.5 }
+    local items = plugin:buildLibraryWorkItems(view)
+    local info = tostring(items[1].text)
+    check("сводка книги: «Прогресс на сервере: 37%»",
+        info:find("Прогресс на сервере: 37%", 1, true) ~= nil, info)
+    local row = plugin:buildLibraryBookRow(view, {})
+    check("строка списка: «сервер: 37%»", tostring(row.text):find("сервер: 37%", 1, true) ~= nil, row.text)
+    view.lastChapterProgress = nil
+    row = plugin:buildLibraryBookRow(view, {})
+    check("без прогресса на сервере — суффикса нет", tostring(row.text):find("сервер:", 1, true) == nil)
+end
 
 -- ------------------------------------------------------------------
 
