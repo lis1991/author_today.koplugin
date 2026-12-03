@@ -1485,10 +1485,33 @@ do
     calls = {}
     local_percent = 0.99
     pushed = plugin:syncReadingStatus("1", details, path, "Reading", { pushed_percent = 0.5 })
-    check("дочитана (99%): позиция (глава 102, 98.67%) + полка «Прочитано»",
-        pushed and pushed.percent == 0.99 and #calls == 2 and calls[2][3] == "Finished"
-        and calls[1][3] == 102 and math.abs(calls[1][5] - 98.67) < 0.01,
-        tostring(calls[1] and calls[1][5]))
+    check("дочитана (99%), статус книги неизвестен: полка «Читаю», не «Прочитано»",
+        pushed and pushed.percent == 0.99 and #calls == 1
+        and calls[1][1] == "progress" and calls[1][3] == 102
+        and math.abs(calls[1][5] - 98.67) < 0.01,
+        tostring(calls[1] and calls[1][3]))
+
+    -- Правило онгоинга: «Прочитано» ставится только завершённым книгам
+    local finished_details = { isFinished = true, chapters = details.chapters }
+    local ongoing_details = { isFinished = false, chapters = details.chapters }
+
+    calls = {}
+    local_percent = 0.99
+    pushed = plugin:syncReadingStatus("1", finished_details, path, "Reading", { pushed_percent = 0.5 })
+    check("дочитана (99%), книга завершена автором: полка «Прочитано»",
+        pushed and #calls == 2 and calls[2][3] == "Finished",
+        tostring(calls[2] and calls[2][3]))
+
+    calls = {}
+    pushed = plugin:syncReadingStatus("1", ongoing_details, path, "Saved", nil)
+    check("онгоинг дочитан до конца доступных глав: остаётся в «Читаю»",
+        pushed and #calls == 2 and calls[2][3] == "Reading",
+        tostring(calls[2] and calls[2][3]))
+
+    calls = {}
+    pushed = plugin:syncReadingStatus("1", ongoing_details, path, "Finished", { pushed_percent = 0.99 })
+    check("онгоинг стоит в «Прочитанных» (старая версия плагина): полку не трогаем",
+        pushed == nil and #calls == 0)
 
     calls = {}
     pushed = plugin:syncReadingStatus("1", details, path, "Finished", { pushed_percent = 0.99 })
@@ -1607,7 +1630,7 @@ do
     plugin._bookIsOpen = orig_open
 end
 
--- Тумблер в настройках и приём прогресса с сервера (сводка и строка списка)
+-- Тумблер в настройках и приём прогресса с сервера (страница книги, список)
 do
     local texts = {}
     for _, item in ipairs(plugin:buildSettingsItems()) do texts[#texts + 1] = tostring(item.text) end
@@ -1615,17 +1638,427 @@ do
     check("в настройках есть тумблер «Синхронизировать статус чтения»",
         texts:find("Синхронизировать статус чтения (позиция и полка, обе стороны): вкл", 1, true) ~= nil, texts)
 
+    -- сводка о книге переехала на страницу «О книге»: первая строка меню
+    -- книги — кнопка перехода (по требованию пользователя)
     local view = { id = 777, title = "Книга", inLibraryState = "Reading",
         lastReadTime = "2026-01-02T10:00:00Z", lastChapterProgress = 37.5 }
     local items = plugin:buildLibraryWorkItems(view)
-    local info = tostring(items[1].text)
-    check("сводка книги: «Прогресс на сервере: 37%»",
-        info:find("Прогресс на сервере: 37%", 1, true) ~= nil, info)
+    check("меню книги: первая строка — кнопка «О книге»",
+        tostring(items[1].text):find("О книге", 1, true) ~= nil, tostring(items[1].text))
+    local info_items = plugin:buildBookInfoItems({
+        work_id = "777", lib_work = view, view = view,
+        details = { isFinished = false, workForm = "Novel", price = 0,
+            textLength = 160000, tags = { "фэнтези" },
+            chapters = { { id = 1, title = "Глава 1", textLength = 8000 } } },
+        web = { published_time = "2026-03-01T10:00:00Z" },
+        stats = { library_count = 100, reading_count = 50, saved_count = 20,
+            finished_count = 30 },
+    })
+    local info_text = {}
+    for _, item in ipairs(info_items) do info_text[#info_text + 1] = tostring(item.text) end
+    info_text = table.concat(info_text, "\n")
+    check("страница книги: «Прогресс на сервере: 37%»",
+        info_text:find("Прогресс на сервере: 37%", 1, true) ~= nil, info_text)
+    check("страница книги: форма, статус онгоинга, доступ, размер и а.л.",
+        info_text:find("Форма: Роман", 1, true) ~= nil
+        and info_text:find("Статус: онгоинг", 1, true) ~= nil
+        and info_text:find("бесплатно", 1, true) ~= nil
+        and info_text:find("Размер: 160000 зн.", 1, true) ~= nil
+        and info_text:find("(4,00 а.л.)", 1, true) ~= nil, info_text)
+    check("страница книги: дата публикации и оглавление из API",
+        info_text:find("Опубликовано: 01.03.2026", 1, true) ~= nil
+        and info_text:find("Оглавление (1)", 1, true) ~= nil
+        and info_text:find("дата завершения: — (книга не завершена)", 1, true) ~= nil, info_text)
+    check("страница книги: статистика чтения",
+        info_text:find("в библиотеках: 100", 1, true) ~= nil
+        and info_text:find("читают: 50", 1, true) ~= nil
+        and info_text:find("прочитано: 30", 1, true) ~= nil, info_text)
+    check("страница книги: теги и дата завершения для завершённой книги",
+        info_text:find("Теги: фэнтези", 1, true) ~= nil, info_text)
+    local finished_info_text = {}
+    for _, item in ipairs(plugin:buildBookInfoItems({
+        work_id = "778", lib_work = { id = 778, title = "Готовая" },
+        view = { id = 778, title = "Готовая" },
+        details = { isFinished = true, finishTime = "2026-05-01T09:00:00Z" },
+    })) do finished_info_text[#finished_info_text + 1] = tostring(item.text) end
+    finished_info_text = table.concat(finished_info_text, "\n")
+    check("страница книги: дата завершения у завершённой книги",
+        finished_info_text:find("Весь текст опубликован: 01.05.2026", 1, true) ~= nil,
+        finished_info_text)
+
     local row = plugin:buildLibraryBookRow(view, {})
     check("строка списка: «сервер: 37%»", tostring(row.text):find("сервер: 37%", 1, true) ~= nil, row.text)
     view.lastChapterProgress = nil
     row = plugin:buildLibraryBookRow(view, {})
     check("без прогресса на сервере — суффикса нет", tostring(row.text):find("сервер:", 1, true) == nil)
+end
+
+-- ------------------------------------------------------------------
+-- Парсеры страниц сайта: «О книге», циклы, подборки, подписки, авторы
+-- ------------------------------------------------------------------
+
+group("Парсеры страниц сайта (окна О книге / циклов / подборок / подписок)")
+
+do
+    local ATWebParse = require("ATWebParse")
+    local read_fixture = function(name)
+        local file = io.open("tests/fixtures/" .. name, "r")
+        if not file then error("fixture missing: " .. name) end
+        local text = file:read("*a")
+        file:close()
+        return text
+    end
+
+    check("isChallengePage: заглушка DDoS-Guard распознана",
+        ATWebParse.isChallengePage('<body data-ddg-origin="true">'
+            .. '<script src="/.well-known/ddos-guard/js-challenge/index.js"></script></body>')
+        and not ATWebParse.isChallengePage("<html>обычный текст</html>"))
+    check("htmlToText: теги и сущности убраны",
+        ATWebParse.htmlToText("<p>А&nbsp;&amp;&nbsp;Б</p>") == "А & Б",
+        ATWebParse.htmlToText("<p>А&nbsp;&amp;&nbsp;Б</p>"))
+
+    local web = ATWebParse.parseWorkPage(read_fixture("web_work_page.html"))
+    check("страница книги: название, автор, логин",
+        web.title == "Тестовая книга" and web.author == "Тест Автор"
+        and web.author_login == "testauthor",
+        tostring(web.title) .. "/" .. tostring(web.author))
+    check("страница книги: жанры, статус, дата завершения",
+        web.genres == "Роман / Фанфик, Боевая фантастика" and web.status == "весь текст"
+        and web.finish_time == "2025-02-02T12:57:22.4630000Z", tostring(web.genres))
+    check("страница книги: размер, а.л., цикл с номером тома",
+        web.size == 844484 and math.abs(web.sheets - 21.11) < 1e-9
+        and web.series_id == 40573 and web.series_title == "Тестовый цикл"
+        and web.series_number == 2, tostring(web.size))
+    check("страница книги: опубликовано, скачали, просмотры, лайки",
+        web.published_time == "2024-04-12T16:40:18.1830000Z" and web.downloaded == 2910
+        and web.views == 376971 and web.likes == 2069, tostring(web.downloaded))
+    check("страница книги: рецензии, подборки, теги",
+        web.reviews_count == 3 and web.collections_count == 5
+        and web.tags[1] == "worm" and web.tags[2] == "фантастика",
+        table.concat(web.tags, ","))
+    check("страница книги: аннотация и примечания автора без разметки",
+        web.annotation == "Краткая аннотация тестовой книги."
+        and web.author_notes == "Тестовые примечания автора.",
+        tostring(web.annotation))
+    check("страница книги: оглавление из вкладки «Оглавление»",
+        web.chapters ~= nil and #web.chapters == 3
+        and web.chapters[1].id == "9001" and web.chapters[1].title == "Глава 1. Начало."
+        and web.chapters[3].title == "Интерлюдия",
+        tostring(web.chapters and #web.chapters))
+
+    local series = ATWebParse.parseSeriesPage(read_fixture("web_series_page.html"))
+    check("страница цикла: название, автор, статус, даты",
+        series.title == "Тестовый цикл" and series.author_login == "testauthor"
+        and series.status == "не завершен"
+        and series.published_time == "2024-04-12T16:40:18.1830000Z"
+        and series.updated_time == "2024-09-12T09:04:50.5230000Z",
+        tostring(series.title))
+    check("страница цикла: описание из блока (meta — запасной вариант)",
+        series.description == "Описание тестового цикла из блока описания.",
+        tostring(series.description))
+    check("страница цикла: две книги в порядке цикла",
+        #series.works == 2 and series.works[1].id == "101" and series.works[1].order == 1
+        and series.works[2].id == "102" and series.works[2].order == 2,
+        tostring(#series.works))
+    check("страница цикла: поля книги (автор, размер, доступ, статус, аннотация)",
+        series.works[1].title == "Первая книга цикла" and series.works[1].author == "Тест Автор"
+        and series.works[1].size == 100500 and math.abs(series.works[1].sheets - 2.51) < 1e-9
+        and series.works[1].access == "Бесплатно" and series.works[1].status == "весь текст"
+        and series.works[1].finish_time == "2025-01-01T00:00:00.0000000Z"
+        and series.works[1].annotation == "Аннотация первой книги цикла.",
+        tostring(series.works[1].access))
+    check("страница цикла: платная книга — «Цена 169 ₽», онгоинг",
+        series.works[2].access == "Цена 169 ₽" and series.works[2].status == "в процессе",
+        tostring(series.works[2].access))
+
+    local collection = ATWebParse.parseCollectionPage(read_fixture("web_collection_page.html"))
+    check("страница подборки: название, описание, теги",
+        collection.title == "Тестовая подборка"
+        and collection.description == "Книги о магических школах. Вторая абзац описания."
+        and collection.tags[1] == "фэнтези" and collection.tags[2] == "академия",
+        tostring(collection.description))
+    check("страница подборки: две книги с датой добавления и пагинацией",
+        #collection.works == 2 and collection.works[1].id == "201"
+        and collection.works[1].added_time == "2026-11-06T10:19:58.2230000Z"
+        and collection.works[1].author == "Автор Бета"
+        and collection.next_page == "/collection/6137?page=2",
+        tostring(collection.next_page))
+
+    local cards = ATWebParse.parseCollectionCards(read_fixture("web_collection_cards.html"))
+    check("карточки подборок: две карточки с числом книг",
+        #cards.collections == 2 and cards.collections[1].id == 6137
+        and cards.collections[1].title == "Первая тестовая подборка"
+        and cards.collections[1].works_count == 57 and cards.collections[2].works_count == 187,
+        tostring(#cards.collections))
+
+    local following = ATWebParse.parseFollowingPage(read_fixture("web_following_page.html"))
+    check("подписки: два пользователя с числами из подсказок",
+        #following.users == 2 and following.users[1].login == "beta_author"
+        and following.users[1].name == "Новиков Артем"
+        and following.users[1].rating == 93401 and following.users[1].subscribers == 3294
+        and following.users[1].works_count == 10
+        and following.users[2].login == "gamma_author"
+        and following.next_page == "/u/testauthor/following?page=2",
+        tostring(following.users[1].rating))
+
+    local profile = ATWebParse.parseProfilePage(read_fixture("web_profile_page.html"))
+    check("профиль: логин, имя, статус, описание о себе",
+        profile.login == "testauthor" and profile.name == "Тест Автор"
+        and profile.status == "Как же я устал"
+        and profile.about == "Депрессивный читака и писака. ТГ: https://t.me/at_test",
+        tostring(profile.about))
+    check("профиль: рейтинг автора из подсказки", profile.rating == 106518)
+
+    local works = ATWebParse.parseAuthorWorksPage(read_fixture("web_author_works_page.html"))
+    check("произведения автора: две книги",
+        #works.works == 2 and works.works[1].id == "301" and works.works[2].id == "302",
+        tostring(#works.works))
+    check("произведения автора: название из якоря, размер, даты",
+        works.works[1].title == "Большая книга" and works.works[1].size == 2524148
+        and math.abs(works.works[1].sheets - 63.10) < 1e-9
+        and works.works[1].published_time == "2026-03-15T13:31:23.1070000Z"
+        and works.works[1].update_time == "2026-11-29T16:09:57.4170000Z",
+        tostring(works.works[1].title))
+    check("произведения автора: доступ, статус и счётчики из подсказок",
+        works.works[1].access == "Свободный доступ" and works.works[1].status == "в процессе"
+        and works.works[1].views == 1446042 and works.works[1].likes == 4305
+        and works.works[1].comments == 19600 and works.works[1].reviews == 1,
+        tostring(works.works[1].likes))
+    check("произведения автора: аннотация без разметки",
+        works.works[1].annotation == "Умереть и переродиться. Получить Гачу.",
+        tostring(works.works[1].annotation))
+    check("произведения автора: книга без доп. блоков не ломает разбор",
+        works.works[2].title == "Маленькая книга" and works.works[2].size == 40000
+        and works.works[2].status == "весь текст" and works.works[2].annotation == nil)
+
+    check("пустые входы: nil/заглушка → пустые результаты",
+        #ATWebParse.parseWorkPage(nil).tags == 0
+        and #ATWebParse.parseSeriesPage("").works == 0
+        and #ATWebParse.parseCollectionCards(read_fixture("web_work_page.html") and
+            '<html><title>DDoS-Guard</title></html>').collections == 0)
+end
+
+group("Новые окна плагина: меню и действия")
+
+do
+    -- корневое меню: новые пункты
+    local root_text = {}
+    for _, item in ipairs(plugin:buildMainMenuItems()) do
+        root_text[#root_text + 1] = tostring(item.text)
+    end
+    root_text = table.concat(root_text, "\n")
+    check("в корневом меню есть «Подборки»",
+        root_text:find("Подборки", 1, true) ~= nil, root_text)
+    check("в корневом меню есть «Люди, на которых я подписан»",
+        root_text:find("Люди, на которых я подписан", 1, true) ~= nil, root_text)
+
+    -- меню книги: кнопка «О книге» + пункт возврата онгоинга
+    local items = plugin:buildLibraryWorkItems({ id = 901, title = "Онгоинг в прочитанных",
+        isFinished = false, inLibraryState = "Finished" })
+    local texts = {}
+    for _, item in ipairs(items) do texts[#texts + 1] = tostring(item.text) end
+    texts = table.concat(texts, "\n")
+    check("меню книги: первая строка — кнопка страницы книги",
+        tostring(items[1].text):find("О книге", 1, true) ~= nil)
+    check("меню книги: онгоинг в «Прочитанных» — пункт возврата в «Читаю»",
+        texts:find("Вернуть в «Читаю»", 1, true) ~= nil, texts)
+
+    items = plugin:buildLibraryWorkItems({ id = 902, title = "Завершённая",
+        isFinished = true, inLibraryState = "Finished" })
+    texts = {}
+    for _, item in ipairs(items) do texts[#texts + 1] = tostring(item.text) end
+    texts = table.concat(texts, "\n")
+    check("меню книги: завершённая книга — пункта возврата нет",
+        texts:find("Вернуть в «Читаю»", 1, true) == nil, texts)
+
+    -- строка списка цикла/подборки: суффиксы полки/онгоинга/размера
+    local row = plugin:workRowMenuItem({ id = 903, title = "Книга окна цикла",
+        author = "Тест Автор", inLibraryState = "Reading", isFinished = false,
+        size = 100500 }, "2. ")
+    local row_text = tostring(row.text)
+    check("строка окна цикла: префикс, полка, онгоинг, размер",
+        row_text:find("^2%. Тест Автор — Книга окна цикла") ~= nil
+        and row_text:find("читаю", 1, true) ~= nil
+        and row_text:find("онгоинг", 1, true) ~= nil
+        and row_text:find("100500 зн.", 1, true) ~= nil, row_text)
+
+    -- окно подборки: сортировки (по автору и по добавлению, оба направления)
+    local state = {
+        collection_id = 1, title = "Сортировочная", rows = {
+            { id = 201, title = "Бета", author = "Автор Бета", added_time = "2026-03-01T00:00:00Z" },
+            { id = 202, title = "Альфа", author = "Автор Альфа", added_time = "2026-02-01T00:00:00Z" },
+            { id = 203, title = "Гамма", author = "ветеран", added_time = "2026-01-01T00:00:00Z" },
+        },
+        sort = "added_desc", page = 1, next_page = nil, loaded_pages = 1,
+        description = "Описание", tags = { "тег" },
+        load_more = function() end,
+    }
+    local function collection_texts(sort_value)
+        state.sort = sort_value
+        local list = {}
+        for _, item in ipairs(plugin:buildCollectionItems(state)) do
+            list[#list + 1] = tostring(item.text)
+        end
+        return table.concat(list, "\n")
+    end
+    local text_asc = collection_texts("author_asc")
+    check("подборка: сортировка по автору А→Я",
+        text_asc:find("Автор Альфа — Альфа") ~= nil
+        and text_asc:find("Автор Альфа — Альфа") < text_asc:find("Автор Бета — Бета")
+        and text_asc:find("вотеран", 1, true) == nil
+        and text_asc:find("ветеран — Гамма") ~= nil
+        and text_asc:find("ветеран — Гамма") > text_asc:find("Автор Бета — Бета"), text_asc)
+    local text_desc = collection_texts("author_desc")
+    check("подборка: сортировка по автору Я→А",
+        text_desc:find("ветеран — Гамма") ~= nil
+        and text_desc:find("ветеран — Гамма") < text_desc:find("Автор Бета — Бета"), text_desc)
+    local text_added = collection_texts("added_desc")
+    check("подборка: по добавлению — новые сверху",
+        text_added:find("Бета") ~= nil and text_added:find("Бета") < text_added:find("Альфа"), text_added)
+    local text_added_asc = collection_texts("added_asc")
+    check("подборка: по добавлению — старые сверху",
+        text_added_asc:find("Гамма") ~= nil and text_added_asc:find("Гамма") < text_added_asc:find("Альфа"),
+        text_added_asc)
+    check("подборка: описание, теги и строка сортировки в меню",
+        text_asc:find("Описание подборки", 1, true) ~= nil
+        and text_asc:find("Сортировка: ", 1, true) ~= nil, text_asc)
+
+    -- карточки подборок
+    local card_items = plugin:buildCollectionCardItems({ collections = {
+        { id = 6137, title = "Первая тестовая подборка", author = "Тест Автор", works_count = 57 },
+    } })
+    check("список подборок: карточка с числом книг и автором",
+        tostring(card_items[1].text):find("Первая тестовая подборка (57)", 1, true) ~= nil
+        and tostring(card_items[1].text):find("Тест Автор", 1, true) ~= nil,
+        tostring(card_items[1] and card_items[1].text))
+    card_items = plugin:buildCollectionCardItems({ collections = {} })
+    check("список подборок: пустой список не падает",
+        tostring(card_items[1].text):find("Подборок нет", 1, true) ~= nil)
+
+    -- окно автора
+    local author_items = plugin:buildAuthorItems({
+        login = "testauthor", name = "Тест Автор", status = "Как же я устал",
+        about = "Депрессивный читака и писака.", rating = 106518, subscribers = 2184,
+    }, "testauthor")
+    local author_text = {}
+    for _, item in ipairs(author_items) do author_text[#author_text + 1] = tostring(item.text) end
+    author_text = table.concat(author_text, "\n")
+    check("окно автора: описание о себе и четыре раздела",
+        author_text:find("Базовое описание о себе", 1, true) ~= nil
+        and author_text:find("Произведения автора", 1, true) ~= nil
+        and author_text:find("Циклы автора", 1, true) ~= nil
+        and author_text:find("Подборки автора", 1, true) ~= nil
+        and author_text:find("Его библиотека", 1, true) ~= nil, author_text)
+    check("окно автора: рейтинг и подписчики",
+        author_text:find("рейтинг автора 106518", 1, true) ~= nil
+        and author_text:find("подписчиков 2184", 1, true) ~= nil, author_text)
+
+    -- библиотека автора: три полки
+    local lib_items = plugin:buildAuthorLibraryItems("testauthor")
+    local lib_text = {}
+    for _, item in ipairs(lib_items) do lib_text[#lib_text + 1] = tostring(item.text) end
+    lib_text = table.concat(lib_text, "\n")
+    check("библиотека автора: полки «Читаю», «Отложено», «Прочитанные»",
+        lib_text:find("«Читаю»", 1, true) ~= nil and lib_text:find("«Отложено»", 1, true) ~= nil
+        and lib_text:find("«Прочитанные»", 1, true) ~= nil, lib_text)
+end
+
+group("Клиент: страницы сайта и статистика")
+
+do
+    local Client = require("AuthorTodayClient")
+    local orig_webpage, orig_json, orig_token = Client.fetchWebPage, Client.getJSON, Client.ensureApiToken
+    local captured = {}
+
+    captured = {}
+    Client.ensureApiToken = function() return { ok = true } end
+    Client.fetchWebPage = function(_, url)
+        captured[#captured + 1] = url
+        return "<html><h1>ok</h1></html>", nil
+    end
+    local result = Client:getWorkWebPage("101")
+    check("getWorkWebPage: GET страницы книги",
+        result.ok and captured[1] == Client.WEB .. "/work/101"
+        and result.web ~= nil, captured[1])
+
+    captured = {}
+    Client.fetchWebPage = function()
+        return '<html><script src="/.well-known/ddos-guard/js-challenge/view.js"></script></html>', nil
+    end
+    result = Client:getWorkWebPage("101")
+    check("getWorkWebPage: заглушка DDoS-Guard → понятная ошибка",
+        not result.ok and tostring(result.error):find("DDoS%-Guard") ~= nil, tostring(result.error))
+
+    captured = {}
+    Client.fetchWebPage = function(_, url)
+        captured[#captured + 1] = url
+        return "<html>series</html>", nil
+    end
+    result = Client:getCollectionPage("6137", 2)
+    check("getCollectionPage: страница 2 → ?page=2",
+        result.ok and captured[1] == Client.WEB .. "/collection/6137?page=2", captured[1])
+    captured = {}
+    result = Client:getCollectionPage("6137")
+    check("getCollectionPage: без страницы — URL чистый",
+        result.ok and captured[1] == Client.WEB .. "/collection/6137", captured[1])
+
+    captured = {}
+    Client.fetchWebPage = function(_, url)
+        captured[#captured + 1] = url
+        return "<html>following</html>", nil
+    end
+    result = Client:getFollowingPage("testauthor", 1)
+    check("getFollowingPage: /u/{login}/following",
+        result.ok and captured[1] == Client.WEB .. "/u/testauthor/following"
+        and result.page ~= nil, captured[1])
+    captured = {}
+    Client.fetchWebPage = function(_, url)
+        captured[#captured + 1] = url
+        return "<html>library</html>", nil
+    end
+    result = Client:getUserLibrary("testauthor", "reading")
+    check("getUserLibrary: /u/{login}/library?tab=reading",
+        result.ok and captured[1] == Client.WEB .. "/u/testauthor/library?tab=reading", captured[1])
+
+    captured = {}
+    Client.getJSON = function(_, url)
+        captured[#captured + 1] = url
+        return { ok = true, data = { isSuccessful = true, data = {
+            totalCount = 6016, readingCount = 3549, savedCount = 1018,
+            finishedCount = 1449, dislikedCount = 547 } } }
+    end
+    result = Client:getWorkStats("101")
+    check("getWorkStats: публичный запрос вкладки «Статистика»",
+        result.ok and captured[1] == Client.WEB .. "/work/work-stats?workId=101"
+        and result.stats.library_count == 6016 and result.stats.reading_count == 3549
+        and result.stats.saved_count == 1018 and result.stats.finished_count == 1449
+        and result.stats.disliked_count == 547, captured[1])
+    Client.getJSON = function()
+        return { ok = true, data = { isSuccessful = false, messages = { "нет" } } }
+    end
+    result = Client:getWorkStats("101")
+    check("getWorkStats: отказ сайта → ошибка без исключения",
+        not result.ok and result.error ~= nil, tostring(result.error))
+
+    captured = {}
+    Client.getJSON = function(_, url)
+        captured[#captured + 1] = url
+        return { ok = true, data = {
+            { id = 101, title = "Первая", inLibraryState = "Reading" },
+            { id = 102, title = "Вторая", inLibraryState = nil },
+        } }
+    end
+    result = Client:getWorkMetaInfoBatch({ "101", 102 })
+    check("getWorkMetaInfoBatch: ids[0]/ids[1] в URL, карты по строковому id",
+        result.ok and captured[1] == Client.API .. "/v1/work/meta-info?ids[0]=101&ids[1]=102"
+        and result.works["101"].inLibraryState == "Reading" and result.works["102"] ~= nil,
+        captured[1])
+    result = Client:getWorkMetaInfoBatch({})
+    check("getWorkMetaInfoBatch: без id — отказ без запроса",
+        not result.ok and #captured == 1, tostring(result.error))
+
+    Client.fetchWebPage, Client.getJSON, Client.ensureApiToken =
+        orig_webpage, orig_json, orig_token
 end
 
 -- ------------------------------------------------------------------

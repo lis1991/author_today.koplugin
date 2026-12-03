@@ -232,7 +232,8 @@ function AuthorTodayClient:getJSON(url, headers)
     local decoded, _, err = ATUtils.json.decode(body)
     if not decoded then
         -- страница с защитой DDoS-Guard приходит как HTML
-        if body:find("ddos%-guard", 1, true) or body:find("Just a moment", 1, true) then
+        -- (литеральный поиск: «ddos-guard» без паттерн-эскейпа, см. ATWebParse)
+        if body:find("ddos-guard", 1, true) or body:find("Just a moment", 1, true) then
             return { ok = false, error = "Запрос заблокирован защитой сайта (DDoS-Guard). Попробуйте позже." }
         end
         return { ok = false, error = "Некорректный ответ сервера: " .. tostring(err) }
@@ -254,10 +255,12 @@ function AuthorTodayClient:apiHeaders()
 end
 
 -- Сохраняет данные пользователя после успешного входа (общий шаг для
--- всех способов входа).
+-- всех способов входа). login — имя входа сайта (для адресов /u/{login}),
+-- оно же user_name в cookie-режиме.
 function AuthorTodayClient:_saveUserInfo(user)
     Storage:write("user_id", user.id)
     Storage:write("user_name", user.name)
+    if user.login then Storage:write("user_login", user.login) end
 end
 
 --[[
@@ -472,7 +475,11 @@ function AuthorTodayClient:getCurrentUser()
         local code = result.data and result.data.code
         return { ok = false, error = (type(code) == "string" and code or result.error) }
     end
-    return { ok = true, user = { id = result.data.id, name = result.data.fio or result.data.userName or result.data.login } }
+    return { ok = true, user = {
+        id = result.data.id,
+        name = result.data.fio or result.data.userName or result.data.login,
+        login = result.data.userName or result.data.login,
+    } }
 end
 
 -- Проверяет авторизацию, при необходимости обновляет токен. Данные логина/пароля
@@ -485,11 +492,17 @@ function AuthorTodayClient:ensureAuth()
         return { ok = false, error = check.error }
     end
     local user = self:getCurrentUser()
-    if user.ok then return { ok = true, user = user.user } end
+    if user.ok then
+        self:_saveUserInfo(user.user)
+        return { ok = true, user = user.user }
+    end
     local refreshed = self:refreshToken()
     if refreshed.ok then
         user = self:getCurrentUser()
-        if user.ok then return { ok = true, user = user.user } end
+        if user.ok then
+            self:_saveUserInfo(user.user)
+            return { ok = true, user = user.user }
+        end
     end
     local login = Storage:read("login")
     local password = Storage:read("password")
@@ -626,8 +639,8 @@ function AuthorTodayClient:checkWebSession()
     end
 
     Storage:write("web_mode", true)
-    self:_saveUserInfo({ id = parsed.user_id, name = login })
-    return { ok = true, user = { id = parsed.user_id, name = login } }
+    self:_saveUserInfo({ id = parsed.user_id, name = login, login = login })
+    return { ok = true, user = { id = parsed.user_id, name = login, login = login } }
 end
 
 -- ------------------------------------------------------------------
@@ -952,6 +965,172 @@ function AuthorTodayClient:updateProgress(work_id, chapter_id, work_progress, ch
         return { ok = false, error = "Не удалось отправить прогресс (HTTP " .. tostring(result.status) .. ")" }
     end
     return { ok = true }
+end
+
+-- ------------------------------------------------------------------
+-- Страницы сайта: книга, цикл, подборки, подписки (окна «О книге»)
+-- ------------------------------------------------------------------
+
+-- GET HTML-страницы сайта с разбором DDoS-Guard-заглушки: заглушка приходит
+-- с HTTP 200, но контента в ней нет — сообщаем об этом явно, а не «пусто».
+function AuthorTodayClient:_fetchSitePage(url)
+    local html, err = self:fetchWebPage(url)
+    if not html then
+        return { ok = false, error = tostring(err or "страница недоступна") }
+    end
+    if ATWebParse.isChallengePage(html) then
+        return { ok = false,
+            error = "Запрос заблокирован защитой сайта (DDoS-Guard). Попробуйте позже." }
+    end
+    return { ok = true, html = html }
+end
+
+--[[
+Страница книги /work/{id} (общедоступна): «Впервые опубликовано», «Скачали»,
+просмотры, лайки, теги, аннотация, примечания автора — то, чего нет в
+/v1/work/{id}/details. Разбор — ATWebParse.parseWorkPage.
+]]
+function AuthorTodayClient:getWorkWebPage(work_id)
+    local page = self:_fetchSitePage(string.format("%s/work/%s", self.WEB, tostring(work_id)))
+    if not page.ok then return page end
+    return { ok = true, web = ATWebParse.parseWorkPage(page.html) }
+end
+
+--[[
+Статистика чтения книги: GET author.today/work/work-stats?workId={id} —
+тот же запрос, что делает вкладка «Статистика» страницы книги (публичный,
+веб-домен, не мобильный API). Возвращает
+{ totalCount, readingCount, savedCount, finishedCount, dislikedCount } —
+«Добавили в библиотеку», «Читаю/слушаю», «Отложено на потом», «Прочитано»,
+«Не интересно». «Скачали» этим запросом не отдаётся — только страница книги.
+]]
+function AuthorTodayClient:getWorkStats(work_id)
+    local result = self:getJSON(string.format("%s/work/work-stats?workId=%s",
+        self.WEB, tostring(work_id)),
+        { ["Accept"] = "application/json, text/javascript, */*; q=0.01",
+          ["X-Requested-With"] = "XMLHttpRequest" })
+    if not result.ok then
+        return { ok = false, error = result.error or "Статистика недоступна" }
+    end
+    local data = result.data and result.data.data or nil
+    if result.data and result.data.isSuccessful == false then
+        return { ok = false, error = "Сайт не отдал статистику книги" }
+    end
+    if type(data) ~= "table" then
+        return { ok = false, error = "Некорректный ответ статистики" }
+    end
+    return { ok = true, stats = {
+        library_count = tonumber(data.totalCount),
+        reading_count = tonumber(data.readingCount),
+        saved_count = tonumber(data.savedCount),
+        finished_count = tonumber(data.finishedCount),
+        disliked_count = tonumber(data.dislikedCount),
+    } }
+end
+
+-- Страница цикла /work/series/{id} (разбор — ATWebParse.parseSeriesPage).
+function AuthorTodayClient:getSeriesPage(series_id)
+    local page = self:_fetchSitePage(
+        string.format("%s/work/series/%s", self.WEB, tostring(series_id)))
+    if not page.ok then return page end
+    return { ok = true, series = ATWebParse.parseSeriesPage(page.html) }
+end
+
+-- Страница подборки /collection/{id} (page ≥ 2 → ?page=N).
+function AuthorTodayClient:getCollectionPage(collection_id, page)
+    local url = string.format("%s/collection/%s", self.WEB, tostring(collection_id))
+    if page and page > 1 then url = url .. "?page=" .. tostring(page) end
+    local result = self:_fetchSitePage(url)
+    if not result.ok then return result end
+    return { ok = true, collection = ATWebParse.parseCollectionPage(result.html) }
+end
+
+-- Страница пользователя: suffix — «collections», «user-collections»,
+-- «following», «works», «series», «library?tab=…», «» (профиль).
+function AuthorTodayClient:getUserPage(login, suffix, page)
+    local url = string.format("%s/u/%s/%s", self.WEB, tostring(login),
+        suffix or "")
+    url = url:gsub("/+$", "")
+    if page and page > 1 then
+        url = url .. (url:find("?", 1, true) and "&" or "?") .. "page=" .. tostring(page)
+    end
+    return self:_fetchSitePage(url)
+end
+
+-- Карточки подборок автора/подписок: suffix «collections» (созданные) или
+-- «user-collections» (подписки).
+function AuthorTodayClient:getCollectionCards(login, suffix)
+    local page = self:getUserPage(login, suffix)
+    if not page.ok then return page end
+    return { ok = true, cards = ATWebParse.parseCollectionCards(page.html) }
+end
+
+-- Подписки на людей /u/{login}/following (page ≥ 2 → ?page=N).
+function AuthorTodayClient:getFollowingPage(login, page)
+    local result = self:getUserPage(login, "following", page)
+    if not result.ok then return result end
+    return { ok = true, page = ATWebParse.parseFollowingPage(result.html) }
+end
+
+-- Профиль автора /u/{login}.
+function AuthorTodayClient:getProfilePage(login)
+    local result = self:getUserPage(login, "")
+    if not result.ok then return result end
+    return { ok = true, profile = ATWebParse.parseProfilePage(result.html) }
+end
+
+-- Произведения автора /u/{login}/works (page ≥ 2 → ?page=N).
+function AuthorTodayClient:getAuthorWorksPage(login, page)
+    local result = self:getUserPage(login, "works", page)
+    if not result.ok then return result end
+    return { ok = true, page = ATWebParse.parseAuthorWorksPage(result.html) }
+end
+
+-- Циклы автора /u/{login}/series.
+function AuthorTodayClient:getAuthorSeriesPage(login)
+    local result = self:getUserPage(login, "series")
+    if not result.ok then return result end
+    return { ok = true, page = ATWebParse.parseAuthorSeriesPage(result.html) }
+end
+
+-- Библиотека пользователя /u/{login}/library?tab=… (разбор — parseLibraryPage).
+function AuthorTodayClient:getUserLibrary(login, tab)
+    local result = self:getUserPage(login, "library?tab=" .. tostring(tab or "reading"))
+    if not result.ok then return result end
+    return { ok = true, page = ATWebParse.parseLibraryPage(result.html) }
+end
+
+--[[
+Мета-информация по списку книг одним запросом:
+GET /v1/work/meta-info?ids[0]=…&ids[1]=… (документированный метод мобильного
+API, модель WorkMetaInfo). Нужно окнам циклов/подборок: полка, статус,
+автор, размер каждой книги — без запроса по каждой. До 100 id (как у
+update-library-state — сервер ограничивает длину запроса).
+]]
+function AuthorTodayClient:getWorkMetaInfoBatch(ids)
+    local prepared = self:ensureApiToken()
+    if not prepared.ok then return prepared end
+    local parts = {}
+    for index, id in ipairs(ids or {}) do
+        local number = tonumber(id)
+        if number then parts[#parts + 1] = "ids[" .. (index - 1) .. "]=" .. tostring(number) end
+    end
+    if #parts == 0 then return { ok = false, error = "Нет id книг" } end
+    if #parts > 100 then
+        return { ok = false, error = "Не более 100 id за запрос" }
+    end
+    local result = self:getJSON(string.format("%s/v1/work/meta-info?%s",
+        self.API, table.concat(parts, "&")), self:apiHeaders())
+    if not result.ok then
+        return { ok = false, error = result.error or "Не удалось получить данные книг" }
+    end
+    local works = {}
+    for _, work in ipairs(type(result.data) == "table" and result.data or {}) do
+        if type(work) == "table" and work.id ~= nil then
+            works[tostring(work.id)] = work
+        end
+    end
+    return { ok = true, works = works }
 end
 
 return AuthorTodayClient

@@ -69,6 +69,7 @@ local Client = require("AuthorTodayClient")
 local Storage = require("AuthorTodayStorage")
 local FB2 = require("AuthorTodayFB2")
 local ATUtils = require("ATUtils")
+local ATWebParse = require("ATWebParse")
 
 local AuthorToday = WidgetContainer:extend{
     name = "author_today",
@@ -100,6 +101,12 @@ end
 -- (см. «Ошибка построения меню» в buildSettingsItems).
 local function infoItem(text)
     return { text = text, callback = function() end }
+end
+
+-- Долгое сообщение (аннотация, примечания автора, описание цикла): окно
+-- без таймаута — закрывается тапом/кнопкой, а не через 5 секунд.
+local function showTextInfo(text)
+    UIManager:show(InfoMessage:new{ text = text })
 end
 
 -- Распознаёт id книги из произвольной вставки: адрес страницы
@@ -568,6 +575,18 @@ function AuthorToday:buildMainMenuItems()
         text = T(_("Скачанные книги (%1)"), downloaded_count),
         callback = function()
             self:showDownloadedBooks()
+        end,
+    }
+    items[#items + 1] = {
+        text = _("Подборки (мои и подписки)"),
+        callback = function()
+            self:openCollectionsMenu()
+        end,
+    }
+    items[#items + 1] = {
+        text = _("Люди, на которых я подписан"),
+        callback = function()
+            self:openSubscriptionsMenu()
         end,
     }
     items[#items + 1] = {
@@ -1285,38 +1304,54 @@ function AuthorToday:buildLibraryListItems()
     return items
 end
 
--- Действия над одной книгой из браузера библиотеки.
-function AuthorToday:buildLibraryWorkItems(lib_work)
+-- Ручной возврат онгоинга из «Прочитано» в «Читаю»: правило синхронизации
+-- «Прочитано никогда не откатывается» не позволяет сделать это автоматически,
+-- но книги, помеченные прочитанными старыми версиями плагина (до правила
+-- онгоинга), пользователь может вернуть вручную. Показывается только для
+-- онгоингов, стоящих в «Прочитанных».
+function AuthorToday:ongoingRepairItem(view)
+    if view.isFinished ~= false then return nil end
+    if view.inLibraryState ~= "Finished" then return nil end
+    local work_id = tostring(view.id)
+    return {
+        text = _("Вернуть в «Читаю» (книга ещё не завершена автором)"),
+        callback = function()
+            networkJob(function()
+                local result = Client:setLibraryState({ work_id }, "Reading")
+                Trapper:reset()
+                if not result.ok then
+                    showError(result.error or "Не удалось изменить полку", 6)
+                    return
+                end
+                -- кеш библиотеки и манифест: чтобы списки сразу показали «Читаю»
+                local cache = Storage:read("library_cache")
+                if cache and type(cache.works) == "table" then
+                    for _, work in ipairs(cache.works) do
+                        if tostring(work.id) == work_id then
+                            work.inLibraryState = "Reading"
+                        end
+                    end
+                    Storage:write("library_cache", cache)
+                end
+                local manifest = Storage:getWork(work_id)
+                if manifest then
+                    manifest.in_library_state = "Reading"
+                    Storage:saveWork(manifest)
+                end
+                self:refreshMenu()
+                showInfo(_("Книга возвращена в «Читаю»."), 4)
+            end)
+        end,
+    }
+end
+
+-- Общие действия над книгой: меню книги, «О книге», окна циклов/подборок/
+-- списков автора. lib_work — таблица с id (и по возможности названием).
+function AuthorToday:buildWorkActionItems(lib_work)
     local work_id = tostring(lib_work.id)
     local selected = selectedWorks()
     local downloaded = Storage:getWork(work_id)
     local items = {}
-
-    -- сводка о книге: форма, цикл, статус, обновление, чтение
-    -- (данные кеша библиотеки, дополненные манифестом скачанной книги)
-    local view = enrichWork(lib_work)
-    local info_lines = {}
-    local form = workFormLabel(view.workForm)
-    if form then info_lines[#info_lines + 1] = T(_("Форма: %1"), tostring(form)) end
-    if view.seriesTitle and view.seriesTitle ~= "" then
-        info_lines[#info_lines + 1] = T(_("Цикл: %1"), tostring(view.seriesTitle))
-    end
-    if view.isFinished ~= nil then
-        info_lines[#info_lines + 1] = view.isFinished and _("Статус: завершена") or _("Статус: онгоинг")
-    end
-    local updated = formatIsoDate(view.lastUpdateTime or view.lastModificationTime)
-    if updated then info_lines[#info_lines + 1] = T(_("Обновлено автором: %1"), updated) end
-    local added = formatIsoDate(view.addedToLibraryTime)
-    if added then info_lines[#info_lines + 1] = T(_("В библиотеке с %1"), added) end
-    local last_read = formatIsoDate(view.lastReadTime)
-    if last_read then info_lines[#info_lines + 1] = T(_("Последнее чтение: %1"), last_read) end
-    -- прогресс с сервера (lastChapterProgress из user-library-diff, в %)
-    local server_progress = tonumber(view.lastChapterProgress)
-    if server_progress and server_progress > 0 then
-        info_lines[#info_lines + 1] = T(_("Прогресс на сервере: %1%"), math.floor(server_progress))
-    end
-    items[#items + 1] = infoItem(#info_lines > 0 and table.concat(info_lines, "\n")
-        or _("Подробные данные появятся после обновления списка с сервера."))
 
     items[#items + 1] = {
         text = downloaded and _("Синхронизировать (обновить книгу)") or _("Скачать книгу"),
@@ -1346,6 +1381,30 @@ function AuthorToday:buildLibraryWorkItems(lib_work)
     return items
 end
 
+-- Действия над одной книгой из браузера библиотеки.
+function AuthorToday:buildLibraryWorkItems(lib_work)
+    local items = {}
+
+    -- сводка о книге вынесена на отдельную страницу «О книге» (по требованию
+    -- пользователя: первая строка меню — кнопка перехода, «с кнопкой назад»)
+    items[#items + 1] = {
+        text = _("О книге: подробная страница (данные, оглавление, цикл, статистика)"),
+        callback = function()
+            self:openBookInfoPage(lib_work)
+        end,
+    }
+
+    -- возврат онгоинга в «Читаю» (книги, помеченные прочитанными раньше)
+    local view = enrichWork(lib_work)
+    local repair = self:ongoingRepairItem(view)
+    if repair then items[#items + 1] = repair end
+
+    for _, action in ipairs(self:buildWorkActionItems(lib_work)) do
+        items[#items + 1] = action
+    end
+    return items
+end
+
 -- Обновление списка библиотеки с сервера (без скачивания книг).
 function AuthorToday:refreshLibraryList()
     networkJob(function()
@@ -1359,6 +1418,925 @@ function AuthorToday:refreshLibraryList()
             showError(library.error, 6)
         end
     end)
+end
+
+-- ------------------------------------------------------------------
+-- Страница книги («О книге»), циклы, подборки, подписки на авторов
+-- ------------------------------------------------------------------
+
+--[[
+Новые окна (по требованию пользователя):
+
+- «О книге» — отдельная страница из меню книги (первая строка-кнопка):
+  форма, статус завершения, доступ, даты публикации/завершения, размер в
+  знаках и авторских листах, теги, лайки/комментарии/награды, рецензии,
+  аннотация, примечания автора, оглавление (независимо от скачивания),
+  статистика чтения и переход в окно цикла.
+  Данные: /v1/work/{id}/details (мобильный API) + публичная страница книги
+  author.today/work/{id} («Впервые опубликовано», «Скачали», просмотры) +
+  author.today/work/work-stats?workId= (счётчики «Добавили в библиотеку»,
+  «Читаю/слушаю», «Отложено», «Прочитано» — тот же запрос, что делает
+  вкладка «Статистика» страницы книги).
+- Окно цикла /work/series/{id} — описание цикла, даты, список томов в
+  порядке цикла; у каждой книги действия как в библиотеке.
+- «Подборки (мои и подписки)» — /u/{login}/collections и
+  /u/{login}/user-collections; окно подборки /collection/{id} — как окно
+  цикла плюс сортировки (по автору и по порядку добавления, по возрастанию
+  и по убыванию) и «Загрузить ещё» для пагинации сайта.
+- «Люди, на которых я подписан» — /u/{login}/following; окно автора —
+  описание о себе и кнопки: произведения, циклы, подборки, библиотека.
+
+Страницы сайта публичны, поэтому запросы идут напрямую (куки сайта
+подставляются автоматически); мобильный API — где есть токен.
+]]
+
+-- Авторские листы: на сайте 1 а.л. = 40 000 печатных знаков (на сайте
+-- десятичная запятая — как на страницах author.today).
+local function authorSheets(size)
+    size = tonumber(size)
+    if not size or size <= 0 then return nil end
+    return (string.format("%.2f", size / 40000):gsub("%.", ","))
+end
+
+-- Доступ из данных API: isPurchased/price (₽ на устройствах может не
+-- отобразиться шрифтом — пишем «руб.»).
+local function accessLabelOfDetails(d)
+    if not d then return nil end
+    local price = tonumber(d.price)
+    if d.isPurchased then
+        return price and price > 0 and T(_("оплачено (%1 руб.)"), price) or _("оплачено")
+    end
+    if price == nil then return nil end
+    if price == 0 then return _("бесплатно") end
+    local label = T(_("платно, %1 руб."), price)
+    if tonumber(d.freeChapterCount) and d.freeChapterCount > 0 then
+        label = label .. T(_(", бесплатных глав: %1"), d.freeChapterCount)
+    end
+    return label
+end
+
+-- Сортировка списков окон подборки: по порядку добавления и по автору,
+-- оба направления. Ключ-тайбрейк по id — table.sort требует строгий порядок.
+local COLLECTION_SORTS = {
+    { value = "added_desc", label = _("по порядку добавления — новые сверху") },
+    { value = "added_asc",  label = _("по порядку добавления — старые сверху") },
+    { value = "author_asc", label = _("по автору — А→Я") },
+    { value = "author_desc", label = _("по автору — Я→А") },
+}
+
+local function sortCollectionRows(rows, sort_value)
+    local sorted = {}
+    for _, row in ipairs(rows) do sorted[#sorted + 1] = row end
+    local id_of = function(row) return tonumber(row.id) or 0 end
+    local author_of = function(row)
+        return ATUtils.lower(tostring(row.author or row.authorFIO or ""))
+    end
+    local added_of = function(row)
+        return ATUtils.parseIsoDate(tostring(row.added_time or "")) or 0
+    end
+    if sort_value == "added_desc" then
+        table.sort(sorted, function(a, b)
+            if added_of(a) ~= added_of(b) then return added_of(a) > added_of(b) end
+            return id_of(a) < id_of(b)
+        end)
+    elseif sort_value == "added_asc" then
+        table.sort(sorted, function(a, b)
+            if added_of(a) ~= added_of(b) then return added_of(a) < added_of(b) end
+            return id_of(a) < id_of(b)
+        end)
+    elseif sort_value == "author_asc" then
+        table.sort(sorted, function(a, b)
+            if author_of(a) ~= author_of(b) then return author_of(a) < author_of(b) end
+            return id_of(a) < id_of(b)
+        end)
+    elseif sort_value == "author_desc" then
+        table.sort(sorted, function(a, b)
+            if author_of(a) ~= author_of(b) then return author_of(a) > author_of(b) end
+            return id_of(a) < id_of(b)
+        end)
+    end
+    return sorted
+end
+
+-- Строка одного списка («окно цикла/подборки/произведений автора»):
+-- короткая сводка + тап открывает меню книги с действиями библиотеки.
+function AuthorToday:workRowMenuItem(row, prefix)
+    local lib_work = {
+        id = row.id,
+        title = row.title,
+        authorFIO = row.author or row.authorFIO,
+        inLibraryState = row.inLibraryState,
+        isFinished = row.isFinished,
+        lastUpdateTime = row.lastUpdateTime or row.update_time,
+        lastChapterProgress = row.lastChapterProgress,
+    }
+    local label = (prefix or "") .. authorTitleLabel(lib_work.authorFIO, lib_work.title, tostring(row.id))
+    local suffix = ""
+    if Storage:getWork(tostring(row.id)) then suffix = suffix .. " • скачана" end
+    local shelf = shelfShortLabel(lib_work.inLibraryState)
+    if shelf then suffix = suffix .. " • " .. shelf end
+    if lib_work.isFinished == false then suffix = suffix .. " • онгоинг" end
+    if row.size then suffix = suffix .. T(_(" • %1 зн."), row.size) end
+    return {
+        text = label .. suffix,
+        callback = function()
+            self:openSubmenu(lib_work.title or tostring(row.id), function()
+                return self:buildLibraryWorkItems(lib_work)
+            end)
+        end,
+    }
+end
+
+-- Список строк книг с «Загрузить ещё» (страницы сайта отдают по ~20 книг).
+local function buildRowListItems(rows, state, plugin)
+    local items = {}
+    if #rows == 0 then
+        items[#items + 1] = infoItem(_("Список пуст."))
+    end
+    for _, row in ipairs(rows) do
+        local prefix = ""
+        if row.order then prefix = row.order .. ". " end
+        items[#items + 1] = plugin:workRowMenuItem(row, prefix)
+    end
+    if state and state.next_page and state.load_more then
+        items[#items + 1] = {
+            text = T(_("Загрузить ещё (страница %1)"), (state.page or 1) + 1),
+            -- load_more сам докачивает страницу, дописывает строки в свой
+            -- список, обновляет state.next_page/state.page и перерисовывает меню
+            callback = function()
+                state.load_more()
+            end,
+        }
+    end
+    return items
+end
+
+-- Логин текущего пользователя для адресов /u/{login}/… (public pages).
+-- В cookie-режиме он уже в user_name; в токен-режиме сохраняется как
+-- user_login при входе/проверке (getCurrentUser → _saveUserInfo).
+function AuthorToday:ownSiteLogin()
+    local login = Storage:read("user_login")
+    if login and login ~= "" then return login end
+    if Storage:read("web_mode") then
+        local name = Storage:read("user_name")
+        if name and name ~= "" then return name end
+    end
+    local auth = Client:ensureAuth()
+    if auth.ok and auth.user and auth.user.login and auth.user.login ~= "" then
+        return auth.user.login
+    end
+    return nil
+end
+
+-- ------------------------------------------------------------------
+-- «О книге»: страница книги
+-- ------------------------------------------------------------------
+
+-- Открытие страницы книги: свежие данные (API + публичная страница +
+-- статистика чтения). Страница книги и статистика публичны — работают
+-- и в cookie-режиме; details доступен при рабочем токене API.
+function AuthorToday:openBookInfoPage(lib_work)
+    local work_id = tostring(lib_work.id)
+    networkJob(function()
+        Trapper:info(_("Author.Today: загрузка страницы книги…"))
+        local info = {
+            work_id = work_id,
+            lib_work = lib_work,
+            view = enrichWork(lib_work),
+        }
+        local details_result = Client:getWorkDetails(work_id)
+        if details_result.ok then info.details = details_result.details end
+        local web_result = Client:getWorkWebPage(work_id)
+        if web_result.ok then info.web = web_result.web end
+        local stats_result = Client:getWorkStats(work_id)
+        if stats_result.ok then info.stats = stats_result.stats end
+        Trapper:reset()
+        if not info.details and not info.web then
+            showError(details_result.error or web_result.error
+                or "Не удалось получить данные книги", 7)
+            return
+        end
+        local title = (info.details and info.details.title)
+            or (info.web and info.web.title)
+            or lib_work.title or work_id
+        self:openSubmenu(T(_("О книге — %1"), title), function()
+            return self:buildBookInfoItems(info)
+        end)
+    end)
+end
+
+-- Строка сводки: соединяет непустые значения через « • ». Принимает
+-- значения параметрами (а не таблицей): nil-«дыры» в конструкторе таблицы
+-- обрывают ipairs, а select("#", ...) видит все аргументы.
+local function joinedInfo(...)
+    local values = {}
+    for index = 1, select("#", ...) do
+        local part = select(index, ...)
+        if part and part ~= "" then values[#values + 1] = tostring(part) end
+    end
+    return #values > 0 and table.concat(values, " • ") or nil
+end
+
+function AuthorToday:buildBookInfoItems(info)
+    local d, web, st = info.details, info.web, info.stats
+    local items = {}
+
+    -- форма / статус / доступ
+    local form = d and d.workForm and workFormLabel(d.workForm) or nil
+    local status_line
+    if d and d.isFinished ~= nil then
+        status_line = d.isFinished and _("завершена") or _("онгоинг")
+    elseif web and web.status then
+        status_line = web.status
+    end
+    local line1 = joinedInfo(
+        form and T(_("Форма: %1"), form) or (web and web.genres and T(_("Форма/жанры: %1"), web.genres)),
+        status_line and T(_("Статус: %1"), status_line),
+        accessLabelOfDetails(d) or (web and web.access and T(_("Доступ: %1"), web.access))
+    )
+    items[#items + 1] = infoItem(line1 or _("Данные книги появятся после обновления."))
+
+    -- даты: публикация, завершение, обновление
+    local published = web and web.published_time
+    local finish = d and d.finishTime or (web and web.finish_time)
+    local updated = (d and (d.lastUpdateTime or d.lastModificationTime)) or nil
+    local line2 = joinedInfo(
+        published and T(_("Опубликовано: %1"), formatIsoDate(published) or published),
+        (d and d.isFinished == false) and _("дата завершения: — (книга не завершена)")
+            or (finish and T(_("Весь текст опубликован: %1"), formatIsoDate(finish) or finish)),
+        updated and T(_("Обновлено: %1"), formatIsoDate(updated) or updated)
+    )
+    if line2 then items[#items + 1] = infoItem(line2) end
+
+    -- чтение в библиотеке: когда добавлена, когда читали, прогресс с сервера
+    -- (то, что раньше было в сводке меню книги; источник — кеш библиотеки)
+    local view = info.view
+    local reading_line = joinedInfo(
+        view.addedToLibraryTime and T(_("В библиотеке с %1"),
+            formatIsoDate(view.addedToLibraryTime) or view.addedToLibraryTime),
+        view.lastReadTime and T(_("Последнее чтение: %1"),
+            formatIsoDate(view.lastReadTime) or view.lastReadTime),
+        tonumber(view.lastChapterProgress) and view.lastChapterProgress > 0
+            and T(_("Прогресс на сервере: %1%"), math.floor(view.lastChapterProgress))
+    )
+    if reading_line then items[#items + 1] = infoItem(reading_line) end
+
+    -- размер
+    local size = d and tonumber(d.textLength) or (web and web.size)
+    if size then
+        local sheets = authorSheets(size)
+        local size_line = T(_("Размер: %1 зн."), size)
+        if sheets then size_line = size_line .. T(_(" (%1 а.л.)"), sheets) end
+        items[#items + 1] = infoItem(size_line)
+    end
+
+    -- теги
+    local tags = (d and d.tags and #d.tags > 0 and d.tags)
+        or (web and web.tags and #web.tags > 0 and web.tags)
+    if tags then
+        items[#items + 1] = infoItem(_("Теги: ") .. table.concat(tags, ", "))
+    end
+
+    -- лайки/комментарии/награды/рецензии/подборки/просмотры
+    local likes = d and tonumber(d.likeCount) or (web and web.likes)
+    local comments = d and tonumber(d.commentCount)
+    local rewards = d and tonumber(d.rewardCount)
+    local reviews = d and tonumber(d.reviewCount) or (web and web.reviews_count)
+    local in_collections = d and tonumber(d.collectionCount) or (web and web.collections_count)
+    local views = web and web.views
+    local counters = joinedInfo(
+        likes and T(_("Нравится: %1"), likes),
+        comments and T(_("Комментарии: %1"), comments),
+        rewards and rewards > 0 and T(_("Награды: %1"), rewards),
+        reviews and T(_("Рецензии: %1"), reviews),
+        in_collections and T(_("В подборках: %1"), in_collections),
+        views and T(_("Просмотры: %1"), views)
+    )
+    if counters then items[#items + 1] = infoItem(counters) end
+
+    -- статистика чтения (вкладка «Статистика» страницы книги): «Добавили
+    -- в библиотеку», «Читаю / слушаю», «Отложено на потом», «Прочитано»,
+    -- «Скачали» (только страница книги). Недоступно — честная строка.
+    local stats_line = joinedInfo(
+        st and st.library_count and T(_("в библиотеках: %1"), st.library_count),
+        st and st.reading_count and T(_("читают: %1"), st.reading_count),
+        st and st.saved_count and T(_("отложено: %1"), st.saved_count),
+        st and st.finished_count and T(_("прочитано: %1"), st.finished_count),
+        web and web.downloaded and T(_("скачали: %1"), web.downloaded)
+    )
+    items[#items + 1] = infoItem(stats_line
+        and T(_("Статистика чтения — %1"), stats_line)
+        or _("Статистика чтения недоступна (сайт не отдал данные)."))
+
+    -- цикл
+    local series_id = d and d.seriesId or (web and web.series_id)
+    local series_title = (d and d.seriesTitle) or (web and web.series_title)
+    if series_id then
+        local series_label = series_title
+            and T(_("Цикл: %1"), series_title)
+            or T(_("Цикл №%1"), series_id)
+        if web and web.series_number then
+            series_label = series_label .. T(_(" (том %1)"), web.series_number)
+        end
+        items[#items + 1] = {
+            text = series_label,
+            callback = function()
+                self:openCycleWindow(series_id, series_title, info.work_id)
+            end,
+        }
+    end
+
+    -- аннотация и примечания автора (полный текст отдельным окном)
+    local annotation = (d and ATWebParse.htmlToText(d.annotation))
+        or (web and web.annotation)
+    if annotation and annotation ~= "" then
+        items[#items + 1] = {
+            text = _("Аннотация (показать)"),
+            callback = function()
+                showTextInfo(annotation)
+            end,
+        }
+    end
+    local notes = (d and ATWebParse.htmlToText(d.authorNotes))
+        or (web and web.author_notes)
+    if notes and notes ~= "" then
+        items[#items + 1] = {
+            text = _("Примечания автора (показать)"),
+            callback = function()
+                showTextInfo(notes)
+            end,
+        }
+    end
+
+    -- оглавление: независимо от того, скачана книга или нет (details API →
+    -- страница книги → манифест скачанной книги)
+    local chapters = (d and d.chapters)
+        or (web and web.chapters)
+        or nil
+    local manifest = Storage:getWork(info.work_id)
+    local chapter_count = chapters and #chapters
+        or (manifest and manifest.chapters and #manifest.chapters)
+    if chapter_count and chapter_count > 0 then
+        items[#items + 1] = {
+            text = T(_("Оглавление (%1)"), chapter_count),
+            callback = function()
+                self:openSubmenu(T(_("Оглавление — %1"), info.lib_work.title or info.work_id),
+                    function()
+                        return self:buildBookTOCItems(info)
+                    end)
+            end,
+        }
+    end
+
+    -- возврат онгоинга в «Читаю» + общие действия книги
+    local repair = self:ongoingRepairItem(info.view)
+    if repair then items[#items + 1] = repair end
+    for _, action in ipairs(self:buildWorkActionItems(info.lib_work)) do
+        items[#items + 1] = action
+    end
+    return items
+end
+
+-- Оглавление книги: список глав с размером и признаками доступности.
+function AuthorToday:buildBookTOCItems(info)
+    local items = {}
+    local chapters
+    if info.details and info.details.chapters then
+        chapters = info.details.chapters
+    elseif info.web and info.web.chapters then
+        chapters = info.web.chapters
+    end
+    if not (chapters and #chapters > 0) then
+        -- запасной источник — манифест скачанной книги (только названия)
+        local manifest = Storage:getWork(info.work_id)
+        if manifest and manifest.chapters and #manifest.chapters > 0 then
+            for index, chapter in ipairs(manifest.chapters) do
+                items[#items + 1] = infoItem(T(_("%1. %2"), index, chapter.title or ""))
+            end
+            return items
+        end
+        return { infoItem(_("Оглавление недоступно.")) }
+    end
+    for index, chapter in ipairs(chapters) do
+        local parts = { T(_("%1. %2"), index, chapter.title or "") }
+        if tonumber(chapter.textLength) then
+            parts[#parts + 1] = T(_("%1 зн."), chapter.textLength)
+        end
+        if chapter.isDraft == true then parts[#parts + 1] = _("черновик") end
+        if chapter.isAvailable == false then parts[#parts + 1] = _("недоступна") end
+        items[#items + 1] = infoItem(table.concat(parts, " • "))
+    end
+    return items
+end
+
+-- ------------------------------------------------------------------
+-- Окно цикла
+-- ------------------------------------------------------------------
+
+function AuthorToday:openCycleWindow(series_id, series_title, current_work_id)
+    networkJob(function()
+        Trapper:info(_("Author.Today: загрузка цикла…"))
+        local result = Client:getSeriesPage(series_id)
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 7)
+            return
+        end
+        local series = result.series
+        -- полки/статусы книг цикла — одним запросом мобильного API (если
+        -- токен работает; при неудаче остаются данные страницы цикла)
+        if #series.works > 0 then
+            local ids = {}
+            if current_work_id then ids[#ids + 1] = current_work_id end
+            for _, row in ipairs(series.works) do ids[#ids + 1] = row.id end
+            local batch = Client:getWorkMetaInfoBatch(ids)
+            if batch.ok then
+                for _, row in ipairs(series.works) do
+                    local meta = batch.works[tostring(row.id)]
+                    if meta then
+                        row.inLibraryState = meta.inLibraryState
+                        row.isFinished = meta.isFinished
+                        row.authorFIO = row.author or meta.authorFIO
+                        row.lastUpdateTime = meta.lastUpdateTime
+                    end
+                end
+            end
+        end
+        local state = {
+            rows = series.works,
+            page = 1,
+            next_page = nil,       -- страница цикла отдаёт список целиком
+        }
+        local title = series.title or series_title or T(_("Цикл №%1"), series_id)
+        self:openSubmenu(T(_("Цикл — %1"), title), function()
+            local items = {}
+            local meta_line = joinedInfo(
+                series.status and T(_("Статус: %1"), series.status),
+                series.published_time and T(_("Опубликован: %1"),
+                    formatIsoDate(series.published_time) or series.published_time),
+                series.updated_time and T(_("Обновлён: %1"),
+                    formatIsoDate(series.updated_time) or series.updated_time),
+                T(_("Книг в цикле: %1"), #series.works)
+            )
+            if meta_line then items[#items + 1] = infoItem(meta_line) end
+            if series.description and series.description ~= "" then
+                items[#items + 1] = {
+                    text = _("Описание цикла (показать)"),
+                    callback = function()
+                        showTextInfo(series.description)
+                    end,
+                }
+            end
+            if series.author_login then
+                items[#items + 1] = {
+                    text = _("Страница автора цикла"),
+                    callback = function()
+                        self:openAuthorWindow(series.author_login)
+                    end,
+                }
+            end
+            for _, item in ipairs(buildRowListItems(state.rows, state, self)) do
+                items[#items + 1] = item
+            end
+            return items
+        end)
+    end)
+end
+
+-- ------------------------------------------------------------------
+-- Подборки: мои и подписки
+-- ------------------------------------------------------------------
+
+function AuthorToday:openCollectionsMenu()
+    networkJob(function()
+        Trapper:info(_("Author.Today: определение логина…"))
+        local login = self:ownSiteLogin()
+        if not login then
+            Trapper:reset()
+            showError(_("Не удалось определить логин: выполните вход в настройках аккаунта."), 7)
+            return
+        end
+        Trapper:info(_("Author.Today: загрузка подборок…"))
+        local mine = Client:getCollectionCards(login, "collections")
+        local subs = Client:getCollectionCards(login, "user-collections")
+        Trapper:reset()
+        if not mine.ok then
+            showError(mine.error, 7)
+            return
+        end
+        if not subs.ok then
+            showError(subs.error, 7)
+            return
+        end
+        self:openSubmenu(_("Подборки"), function()
+            local items = {
+                infoItem(T(_("Создано: %1 • подписок: %2"),
+                    #mine.cards.collections, #subs.cards.collections)),
+            }
+            items[#items + 1] = {
+                text = T(_("Созданные мной (%1)"), #mine.cards.collections),
+                callback = function()
+                    self:openSubmenu(_("Подборки, созданные мной"), function()
+                        return self:buildCollectionCardItems(mine.cards)
+                    end)
+                end,
+            }
+            items[#items + 1] = {
+                text = T(_("Подписки (%1)"), #subs.cards.collections),
+                callback = function()
+                    self:openSubmenu(_("Подписки на подборки"), function()
+                        return self:buildCollectionCardItems(subs.cards)
+                    end)
+                end,
+            }
+            return items
+        end)
+    end)
+end
+
+-- Список карточек подборок (созданные / подписки).
+function AuthorToday:buildCollectionCardItems(cards)
+    local items = {}
+    if #cards.collections == 0 then
+        items[#items + 1] = infoItem(_("Подборок нет."))
+        return items
+    end
+    for card_index, card in ipairs(cards.collections) do
+        local label = T(_("%1 (%2)"), card.title ~= "" and card.title or ("Подборка " .. card.id),
+            card.works_count or 0)
+        if card.author and card.author ~= "" then
+            label = label .. " • " .. card.author
+        end
+        items[#items + 1] = {
+            text = label,
+            callback = function()
+                self:openCollectionWindow(card.id)
+            end,
+        }
+    end
+    return items
+end
+
+-- Окно подборки /collection/{id}: как окно цикла плюс сортировки списка
+-- (по автору и по порядку добавления, по возрастанию и по убыванию)
+-- и «Загрузить ещё» (страницы сайта).
+function AuthorToday:openCollectionWindow(collection_id)
+    local state = {
+        collection_id = collection_id,
+        rows = {},
+        sort = "added_desc",
+        page = 1,
+        next_page = nil,
+        loaded_pages = 0,
+    }
+    networkJob(function()
+        Trapper:info(_("Author.Today: загрузка подборки…"))
+        local result = Client:getCollectionPage(collection_id, 1)
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 7)
+            return
+        end
+        state.title = result.collection.title
+        state.description = result.collection.description
+        state.tags = result.collection.tags
+        state.rows = result.collection.works
+        state.next_page = result.collection.next_page
+        state.loaded_pages = 1
+        state.load_more = function()
+            networkJob(function()
+                Trapper:info(_("Author.Today: загрузка подборки…"))
+                local next_result = Client:getCollectionPage(collection_id, (state.page or 1) + 1)
+                Trapper:reset()
+                if not next_result.ok then
+                    showError(next_result.error, 6)
+                    return
+                end
+                for _, row in ipairs(next_result.collection.works or {}) do
+                    state.rows[#state.rows + 1] = row
+                end
+                state.next_page = next_result.collection.next_page
+                state.page = (state.page or 1) + 1
+                state.loaded_pages = state.loaded_pages + 1
+                self:refreshMenu()
+            end)
+        end
+        self:openSubmenu(T(_("Подборка — %1"), state.title or tostring(collection_id)),
+            function()
+                return self:buildCollectionItems(state)
+            end)
+    end)
+end
+
+function AuthorToday:buildCollectionItems(state)
+    local items = {}
+    local meta_line = joinedInfo(
+        state.title and T(_("«%1»"), state.title),
+        T(_("Книг загружено: %1"), #state.rows),
+        state.loaded_pages > 0 and T(_("страниц: %1"), state.loaded_pages)
+    )
+    if meta_line then items[#items + 1] = infoItem(meta_line) end
+    if state.description and state.description ~= "" then
+        items[#items + 1] = {
+            text = _("Описание подборки (показать)"),
+            callback = function()
+                showInfo(state.description, 0)
+            end,
+        }
+    end
+    if state.tags and #state.tags > 0 then
+        items[#items + 1] = infoItem(_("Теги: ") .. table.concat(state.tags, ", "))
+    end
+
+    -- сортировка списка (радио-пункт с текущим значением)
+    local sort_label
+    for _, entry in ipairs(COLLECTION_SORTS) do
+        if entry.value == state.sort then sort_label = entry.label end
+    end
+    items[#items + 1] = {
+        text = T(_("Сортировка: %1"), sort_label or state.sort),
+        callback = function()
+            self:openSubmenu(_("Сортировка подборки"), function()
+                return self:radioItems(COLLECTION_SORTS, state.sort, function(value)
+                    state.sort = value
+                end)
+            end)
+        end,
+    }
+
+    local sorted = sortCollectionRows(state.rows, state.sort)
+    for _, item in ipairs(buildRowListItems(sorted, state, self)) do
+        items[#items + 1] = item
+    end
+    return items
+end
+
+-- ------------------------------------------------------------------
+-- Люди, на которых я подписан, и окно автора
+-- ------------------------------------------------------------------
+
+function AuthorToday:openSubscriptionsMenu()
+    networkJob(function()
+        Trapper:info(_("Author.Today: определение логина…"))
+        local login = self:ownSiteLogin()
+        if not login then
+            Trapper:reset()
+            showError(_("Не удалось определить логин: выполните вход в настройках аккаунта."), 7)
+            return
+        end
+        Trapper:info(_("Author.Today: загрузка подписок…"))
+        local result = Client:getFollowingPage(login, 1)
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 7)
+            return
+        end
+        local state = {
+            login = login,
+            users = result.page.users,
+            page = 1,
+            next_page = result.page.next_page,
+        }
+        self:openSubmenu(_("Люди, на которых я подписан"), function()
+            local items = {
+                infoItem(T(_("Подписок: %1"), #state.users)),
+            }
+            if #state.users == 0 then
+                items[#items + 1] = infoItem(_("Подписок на людей нет."))
+            end
+            for user_index, user in ipairs(state.users) do
+                local label = T(_("%1 (@%2)"), user.name ~= "" and user.name or user.login, user.login)
+                local counters = joinedInfo(
+                    user.rating and T(_("рейтинг %1"), user.rating),
+                    user.subscribers and T(_("подписчиков %1"), user.subscribers),
+                    user.works_count and T(_("произведений %1"), user.works_count)
+                )
+                if counters then label = label .. " • " .. counters end
+                items[#items + 1] = {
+                    text = label,
+                    callback = function()
+                        self:openAuthorWindow(user.login)
+                    end,
+                }
+            end
+            if state.next_page then
+                items[#items + 1] = {
+                    text = T(_("Загрузить ещё (страница %1)"), state.page + 1),
+                    callback = function()
+                        networkJob(function()
+                            Trapper:info(_("Author.Today: загрузка подписок…"))
+                            local next_result = Client:getFollowingPage(state.login, state.page + 1)
+                            Trapper:reset()
+                            if not next_result.ok then
+                                showError(next_result.error, 6)
+                                return
+                            end
+                            for _, user in ipairs(next_result.page.users) do
+                                state.users[#state.users + 1] = user
+                            end
+                            state.next_page = next_result.page.next_page
+                            state.page = state.page + 1
+                            self:refreshMenu()
+                        end)
+                    end,
+                }
+            end
+            return items
+        end)
+    end)
+end
+
+-- Окно автора: описание о себе + произведения, циклы, подборки, библиотека.
+function AuthorToday:openAuthorWindow(login)
+    networkJob(function()
+        Trapper:info(_("Author.Today: загрузка профиля…"))
+        local result = Client:getProfilePage(login)
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error, 7)
+            return
+        end
+        local profile = result.profile
+        self:openSubmenu(T(_("Автор — %1"), profile.name ~= "" and profile.name or login),
+            function()
+                return self:buildAuthorItems(profile, login)
+            end)
+    end)
+end
+
+function AuthorToday:buildAuthorItems(profile, login)
+    local items = {}
+    local profile_line = joinedInfo(
+        profile.name ~= "" and T(_("@%1"), login),
+        profile.rating and T(_("рейтинг автора %1"), profile.rating),
+        profile.subscribers and T(_("подписчиков %1"), profile.subscribers),
+        profile.friends and T(_("друзей %1"), profile.friends)
+    )
+    if profile_line then items[#items + 1] = infoItem(profile_line) end
+    if profile.status and profile.status ~= "" then
+        items[#items + 1] = infoItem(T(_("Статус: %1"), profile.status))
+    end
+    items[#items + 1] = {
+        text = _("Базовое описание о себе (показать)"),
+        callback = function()
+            showTextInfo(profile.about ~= "" and profile.about
+                or _("Автор не заполнил описание."))
+        end,
+    }
+
+    items[#items + 1] = {
+        text = _("Произведения автора"),
+        callback = function()
+            networkJob(function()
+                Trapper:info(_("Author.Today: загрузка произведений автора…"))
+                local result = Client:getAuthorWorksPage(login, 1)
+                Trapper:reset()
+                if not result.ok then
+                    showError(result.error, 7)
+                    return
+                end
+                local state = {
+                    rows = result.page.works,
+                    page = 1,
+                    next_page = result.page.next_page,
+                    load_more = function()
+                        networkJob(function()
+                            Trapper:info(_("Author.Today: загрузка произведений автора…"))
+                            local next_result = Client:getAuthorWorksPage(login, (state.page or 1) + 1)
+                            Trapper:reset()
+                            if not next_result.ok then
+                                showError(next_result.error, 6)
+                                return
+                            end
+                            for _, row in ipairs(next_result.page.works or {}) do
+                                state.rows[#state.rows + 1] = row
+                            end
+                            state.next_page = next_result.page.next_page
+                            state.page = (state.page or 1) + 1
+                            self:refreshMenu()
+                        end)
+                    end,
+                }
+                self:openSubmenu(_("Произведения автора"), function()
+                    return buildRowListItems(state.rows, state, self)
+                end)
+            end)
+        end,
+    }
+
+    items[#items + 1] = {
+        text = _("Циклы автора"),
+        callback = function()
+            networkJob(function()
+                Trapper:info(_("Author.Today: загрузка циклов автора…"))
+                local result = Client:getAuthorSeriesPage(login)
+                Trapper:reset()
+                if not result.ok then
+                    showError(result.error, 7)
+                    return
+                end
+                local series_list = result.page.series
+                self:openSubmenu(_("Циклы автора"), function()
+                    local sub_items = {}
+                    if #series_list == 0 then
+                        sub_items[#sub_items + 1] = infoItem(_("Циклов нет."))
+                    end
+                    for series_index, series in ipairs(series_list) do
+                        local label = series.title ~= "" and series.title
+                            or T(_("Цикл №%1"), series.id)
+                        if series.status and series.status ~= "" then
+                            label = label .. T(_(" • %1"), series.status)
+                        end
+                        sub_items[#sub_items + 1] = {
+                            text = label,
+                            callback = function()
+                                self:openCycleWindow(series.id, series.title)
+                            end,
+                        }
+                    end
+                    return sub_items
+                end)
+            end)
+        end,
+    }
+
+    items[#items + 1] = {
+        text = _("Подборки автора"),
+        callback = function()
+            networkJob(function()
+                Trapper:info(_("Author.Today: загрузка подборок автора…"))
+                local result = Client:getCollectionCards(login, "collections")
+                Trapper:reset()
+                if not result.ok then
+                    showError(result.error, 7)
+                    return
+                end
+                self:openSubmenu(_("Подборки автора"), function()
+                    return self:buildCollectionCardItems(result.cards)
+                end)
+            end)
+        end,
+    }
+
+    items[#items + 1] = {
+        text = _("Его библиотека"),
+        callback = function()
+            self:openSubmenu(_("Библиотека автора"), function()
+                return self:buildAuthorLibraryItems(login)
+            end)
+        end,
+    }
+    return items
+end
+
+-- Библиотека автора: полки сайта («Читаю»/«Отложено»/«Прочитанные»),
+-- разбор — тот же parseLibraryPage, что и для своей библиотеки.
+function AuthorToday:buildAuthorLibraryItems(login)
+    local tabs = {
+        { value = "reading",  label = SHELF_LABELS.Reading },
+        { value = "saved",    label = SHELF_LABELS.Saved },
+        { value = "finished", label = SHELF_LABELS.Finished },
+    }
+    local items = {
+        infoItem(_("Полки библиотеки автора (библиотека должна быть открытой).")),
+    }
+    for tab_index, tab in ipairs(tabs) do
+        items[#items + 1] = {
+            text = tab.label,
+            callback = function()
+                networkJob(function()
+                    Trapper:info(_("Author.Today: загрузка библиотеки автора…"))
+                    local result = Client:getUserLibrary(login, tab.value)
+                    Trapper:reset()
+                    if not result.ok then
+                        showError(result.error, 7)
+                        return
+                    end
+                    local works = {}
+                    for _, work in ipairs(result.page.works) do
+                        works[#works + 1] = {
+                            id = work.id,
+                            title = work.title,
+                            authorFIO = work.authors,
+                            inLibraryState = ATWebParse.shelfFromState(work.state),
+                        }
+                    end
+                    self:openSubmenu(T(_("Библиотека автора — %1"), tab.label), function()
+                        local sub_items = { infoItem(T(_("Книг: %1"), #works)) }
+                        if #works == 0 then
+                            sub_items[#sub_items + 1] = infoItem(
+                                _("Список пуст — возможно, библиотека закрыта настройками приватности."))
+                        end
+                        for _, work in ipairs(works) do
+                            sub_items[#sub_items + 1] = self:workRowMenuItem(work)
+                        end
+                        return sub_items
+                    end)
+                end)
+            end,
+        }
+    end
+    return items
 end
 
 -- ------------------------------------------------------------------
@@ -1971,9 +2949,21 @@ end
 
 ПОДСЕКЦИЯ 2. Локаль новее → отправить статус на сервер (книга → сервер):
   позицию (POST /v1/reader/update-progress) и полку (update-library-state):
-  «Читаю», если книга начата, «Прочитано», если дочитана (≥ 98%). Полка двигается
-  только вперёд: «Прочитано» никогда не откатывается, полка, выбранная на сайте,
-  не перезаписывается без реального прогресса чтения.
+  «Читаю», если книга начата, «Прочитано», если дочитана (≥ 98%) И книга
+  завершена автором. Полка двигается только вперёд: «Прочитано» никогда
+  не откатывается, полка, выбранная на сайте, не перезаписывается без
+  реального прогресса чтения.
+
+ПРАВИЛО ОНГОИНГА (по требованию пользователя): «Прочитано» ставится только
+когда точно известно, что книга завершена (isFinished == true из /work/{id}/
+details; запасной источник — isFinished из списка библиотеки). Онгоинг,
+дочитанный до конца доступных глав (100% от скачанного файла), НЕ помечается
+прочитанным: новая глава, вышедшая после синхронизации, не должна «тонуть» в
+полке «Прочитанные». Такой книга остаётся в «Читаю» (или переезжает туда с
+«Отложено») и ждёт статуса завершения от автора — когда автор завершит книгу,
+следующая синхронизация сама отметит её прочитанной. Если статус книги
+неизвестен вовсе (запасной путь через страницу ридера без данных API) — тоже
+ждём: неизвестное не считается завершённым.
 
 Позиция берётся из sidecar-настроек KOReader для FB2-файла (DocSettings,
 percent_finished) — сам файл книги не открывается и не меняется. Глава — по
@@ -2051,7 +3041,14 @@ function AuthorToday:syncReadingStatus(work_id, details, path, current_state, pr
     if chapter then
         Client:updateProgress(work_id, chapter.id, percent, chapter_percent or 0)
     end
-    if percent >= 0.98 then
+    -- Правило онгоинга: «Прочитано» — только завершённым книгам (см. шапку
+    -- функции). Онгоинг на 100% остаётся в «Читаю» и ждёт статуса завершения
+    -- от автора; «Прочитано» по-прежнему никогда не откатывается — онгоинг,
+    -- попавший туда раньше (старые версии плагина), не трогаем автоматически,
+    -- в меню книги есть ручной пункт «Вернуть в „Читаю“».
+    local is_finished = details.isFinished
+    if is_finished == nil and lib_work then is_finished = lib_work.isFinished end
+    if percent >= 0.98 and is_finished == true then
         if current_state ~= "Finished" then
             Client:setLibraryState({ work_id }, "Finished")
         end
