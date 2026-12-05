@@ -237,7 +237,13 @@ end
 -- пробелы схлопываются. nil/"" на входе → "".
 local function toText(html)
     if type(html) ~= "string" or html == "" then return "" end
-    local text = html:gsub("<script[%s%S]-</script>", " ")
+    -- смайлы сайта — картинки <img class="emojione" alt="🙂" …>: терять смайл
+    -- нельзя (lossless), возвращаем в текст содержимое alt до среза тегов
+    local text = html:gsub('<img[^>]*class="emojione"[^>]*>', function(tag)
+        local alt = tag:match('alt="([^"]*)"') or tag:match("alt='([^']*)'")
+        return (alt and alt ~= "") and alt or " "
+    end)
+    text = text:gsub("<script[%s%S]-</script>", " ")
         :gsub("<style[%s%S]-</style>", " ")
         :gsub("<[^>]+>", " ")
     text = ATUtils.decodeEntities(text)
@@ -511,6 +517,14 @@ function ATWebParse.parseCollectionPage(html)
         return result
     end
     result.title = ATUtils.trim(toText(html:match('<h1 class="panel%-header">(.-)</h1>')))
+    -- создатель подборки: на странице он только в <title> и meta description —
+    -- «… Автор: Имя @login. Опубликовано: …» (разметка сайта одинакова для всех
+    -- подборок); нужен для кнопки перехода к автору подборки
+    local author_name, author_login = html:match("Автор:%s*(.-)%s*@([%w%.%-_]+)%.%s*Опубликовано")
+    if author_login and author_login ~= "" then
+        result.author_login = author_login
+        result.author_name = ATUtils.trim(toText(author_name))
+    end
     local description_block = html:match('collection%-description([%s%S]-)</div>%s*</div>')
     local description = description_block
         and description_block:match('rich%-text%-content">([%s%S]-)</div>')

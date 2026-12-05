@@ -467,7 +467,12 @@ function ATUtils.extractJSField(source, field)
                 if value then return ATUtils.decodeJSString(value) end
             elseif first == "'" then
                 local value = rest:match("^'([^']*)'")
-                if value then return value end
+                if value then
+                    -- та же расшифровка эскейпов, что у двойных кавычек:
+                    -- authorName на /reader/{id} приходит в одинарных кавычках
+                    -- с апострофами имени как \u0027 («Котобус»)
+                    return ATUtils.decodeJSString(value)
+                end
             else
                 local number = rest:match("^(%-?%d+%.?%d*)")
                 if number then return tonumber(number) end
@@ -549,7 +554,14 @@ function ATUtils.parseReaderIndex(html)
     local title = extractJSField(html, "workTitle")
     if title then result.workTitle = title end
     local author = html:match("authorName%s*:%s*'([^']*)'")
-    if not author then author = extractJSField(html, "authorName") end
+    if author then
+        -- имя автора приходит в одинарных кавычках с заэкранированными
+        -- апострофами (\u0027): без расшифровки в имени файла книги остаются
+        -- «странные наборы символов» вида «Александр \u0027\u0027Котобус\u0027\u0027 Горбов»
+        author = ATUtils.decodeJSString(author)
+    else
+        author = extractJSField(html, "authorName")
+    end
     if author then result.authorName = author end
 
     local pos = html:find("%f[%w_]chapters%s*:%s*%[")

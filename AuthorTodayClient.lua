@@ -1045,6 +1045,20 @@ function AuthorTodayClient:getCollectionPage(collection_id, page)
     return { ok = true, collection = ATWebParse.parseCollectionPage(result.html) }
 end
 
+--[[
+Подборки, в которые входит книга: /work/{id}/collections (страница книги,
+вкладка «Подборки»). Карточки на ней — той же разметки «<div class="collection">»,
+что и списки /u/{login}/collections, поэтому разбор — parseCollectionCards.
+Пустая книга отвечает страницей «пока никто не добавил» — cards.collections
+будет пуст, вызывающий код показывает это сообщением.
+]]
+function AuthorTodayClient:getWorkCollectionsPage(work_id)
+    local result = self:_fetchSitePage(
+        string.format("%s/work/%s/collections", self.WEB, tostring(work_id)))
+    if not result.ok then return result end
+    return { ok = true, cards = ATWebParse.parseCollectionCards(result.html) }
+end
+
 -- Страница пользователя: suffix — «collections», «user-collections»,
 -- «following», «works», «series», «library?tab=…», «» (профиль).
 function AuthorTodayClient:getUserPage(login, suffix, page)

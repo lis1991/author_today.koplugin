@@ -1663,7 +1663,7 @@ do
         info_text:find("Форма: Роман", 1, true) ~= nil
         and info_text:find("Статус: онгоинг", 1, true) ~= nil
         and info_text:find("бесплатно", 1, true) ~= nil
-        and info_text:find("Размер: 160000 зн.", 1, true) ~= nil
+        and info_text:find("Размер: 160к зн.", 1, true) ~= nil
         and info_text:find("(4,00 а.л.)", 1, true) ~= nil, info_text)
     check("страница книги: дата публикации и оглавление из API",
         info_text:find("Опубликовано: 01.03.2026", 1, true) ~= nil
@@ -1777,6 +1777,9 @@ do
         and collection.description == "Книги о магических школах. Вторая абзац описания."
         and collection.tags[1] == "фэнтези" and collection.tags[2] == "академия",
         tostring(collection.description))
+    check("страница подборки: автор (создатель) распознан",
+        collection.author_login == "testauthor" and collection.author_name == "Тест Автор",
+        tostring(collection.author_login) .. "/" .. tostring(collection.author_name))
     check("страница подборки: две книги с датой добавления и пагинацией",
         #collection.works == 2 and collection.works[1].id == "201"
         and collection.works[1].added_time == "2026-11-06T10:19:58.2230000Z"
@@ -1876,11 +1879,11 @@ do
         author = "Тест Автор", inLibraryState = "Reading", isFinished = false,
         size = 100500 }, "2. ")
     local row_text = tostring(row.text)
-    check("строка окна цикла: префикс, полка, онгоинг, размер",
+    check("строка окна цикла: префикс, полка, онгоинг, размер в двух форматах",
         row_text:find("^2%. Тест Автор — Книга окна цикла") ~= nil
         and row_text:find("читаю", 1, true) ~= nil
         and row_text:find("онгоинг", 1, true) ~= nil
-        and row_text:find("100500 зн.", 1, true) ~= nil, row_text)
+        and row_text:find("100к зн. (2,51 а.л.)", 1, true) ~= nil, row_text)
 
     -- окно подборки: сортировки (по автору и по добавлению, оба направления)
     local state = {
@@ -2059,6 +2062,364 @@ do
 
     Client.fetchWebPage, Client.getJSON, Client.ensureApiToken =
         orig_webpage, orig_json, orig_token
+end
+
+-- ------------------------------------------------------------------
+
+group("Размер в двух форматах (к/м зн. + а.л., по требованию пользователя)")
+
+do
+    local function size_line(textLength)
+        local items = plugin:buildBookInfoItems({
+            work_id = "801", lib_work = { id = 801, title = "Размерная" },
+            view = { id = 801 }, details = { textLength = textLength },
+        })
+        for _, item in ipairs(items) do
+            local text = tostring(item.text)
+            if text:find("Размер: ", 1, true) then return text end
+        end
+        return nil
+    end
+    -- диапазоны из требования: 1…999 как есть; 1000…999999 → «1к…999к зн.»;
+    -- 1000000… → «1м…999м зн.»; второй формат — а.л.
+    check("500 зн. — как есть", (size_line(500) or ""):find("Размер: 500 зн.", 1, true) ~= nil,
+        tostring(size_line(500)))
+    check("999 зн. — как есть", (size_line(999) or ""):find("Размер: 999 зн.", 1, true) ~= nil,
+        tostring(size_line(999)))
+    check("1000 → 1к зн.", (size_line(1000) or ""):find("Размер: 1к зн.", 1, true) ~= nil,
+        tostring(size_line(1000)))
+    check("12345 → 12к зн.", (size_line(12345) or ""):find("Размер: 12к зн.", 1, true) ~= nil,
+        tostring(size_line(12345)))
+    check("999999 → 999к зн.", (size_line(999999) or ""):find("Размер: 999к зн.", 1, true) ~= nil,
+        tostring(size_line(999999)))
+    check("1000000 → 1м зн.", (size_line(1000000) or ""):find("Размер: 1м зн.", 1, true) ~= nil,
+        tostring(size_line(1000000)))
+    check("999999999 → 999м зн.", (size_line(999999999) or ""):find("Размер: 999м зн.", 1, true) ~= nil,
+        tostring(size_line(999999999)))
+    check("123456789 → 123м зн.", (size_line(123456789) or ""):find("Размер: 123м зн.", 1, true) ~= nil,
+        tostring(size_line(123456789)))
+    -- оба формата в одной строке на точном значении
+    check("оба формата: 160000 → «160к зн. (4,00 а.л.)»",
+        size_line(160000) == "Размер: 160к зн. (4,00 а.л.)", tostring(size_line(160000)))
+    -- оглавление: размер главы в человеко-читаемом виде
+    local toc_items = plugin:buildBookTOCItems({
+        work_id = "802",
+        details = { chapters = { { id = 1, title = "Глава 1", textLength = 8000 } } },
+    })
+    check("оглавление: размер главы «8к зн.»",
+        tostring(toc_items[1].text):find("8к зн.", 1, true) ~= nil, tostring(toc_items[1].text))
+end
+
+group("Разбивка длинных строк «О книге» (по строке на факт, без подменю)")
+
+do
+    local info_items = plugin:buildBookInfoItems({
+        work_id = "810", lib_work = { id = 810, title = "Строки" },
+        view = { id = 810, lastReadTime = "2026-01-02T10:00:00Z", lastChapterProgress = 37.5 },
+        details = { likeCount = 5, commentCount = 7, collectionCount = 2,
+            textLength = 123456, tags = { "а", "б", "в", "г", "д" } },
+        web = { views = 10, published_time = "2026-03-01T10:00:00Z" },
+        stats = { library_count = 1, reading_count = 2, saved_count = 3, finished_count = 4 },
+    })
+    local texts, joined_found = {}, false
+    for _, item in ipairs(info_items) do
+        local text = tostring(item.text)
+        if text:find(" • ", 1, true) then joined_found = true end
+        texts[#texts + 1] = text
+    end
+    local all = table.concat(texts, "\n")
+    check("страница книги: ни одной объединённой строки «•»", not joined_found, all)
+    check("страница книги: счётчики — по строке на факт",
+        all:find("Нравится: 5", 1, true) ~= nil and all:find("Комментарии: 7", 1, true) ~= nil
+        and all:find("В подборках: 2", 1, true) ~= nil and all:find("Просмотры: 10", 1, true) ~= nil, all)
+    check("страница книги: статистика чтения — по строке на факт",
+        all:find("Статистика чтения — в библиотеках: 1", 1, true) ~= nil
+        and all:find("\nчитают: 2", 1, true) ~= nil and all:find("\nотложено: 3", 1, true) ~= nil
+        and all:find("\nпрочитано: 4", 1, true) ~= nil, all)
+    check("страница книги: чтение — по строке на факт",
+        all:find("Последнее чтение: 02.01.2026", 1, true) ~= nil
+        and all:find("Прогресс на сервере: 37%", 1, true) ~= nil, all)
+    check("страница книги: теги в несколько строк (по три)",
+        all:find("Теги: а, б, в", 1, true) ~= nil and all:find("\nг, д", 1, true) ~= nil, all)
+end
+
+group("Кнопки «Назад» и «На главную» в каждом меню")
+
+do
+    plugin:showMainMenu()
+    local root_texts = {}
+    for _, item in ipairs(plugin._menu_widget.item_table) do
+        root_texts[#root_texts + 1] = tostring(item.text)
+    end
+    local root_all = table.concat(root_texts, "\n")
+    check("корень: «Закрыть Author.Today», кнопки «На главную» нет",
+        root_texts[1] == "Закрыть Author.Today" and root_all:find("На главную", 1, true) == nil,
+        root_all)
+    plugin:openSubmenu("Тестовое подменю", function()
+        return { infoItem("строка") }
+    end)
+    local sub_texts = {}
+    for _, item in ipairs(plugin._menu_widget.item_table) do
+        sub_texts[#sub_texts + 1] = tostring(item.text)
+    end
+    check("подменю: «← Назад» и «На главную»",
+        sub_texts[1] == "← Назад" and sub_texts[2] == "На главную",
+        table.concat(sub_texts, "\n"))
+    plugin:closeMenu()
+end
+
+group("Меню книги: полный список действий в любом списке")
+
+do
+    local items = plugin:buildLibraryWorkItems({ id = 907, title = "Полное меню",
+        inLibraryState = "Reading" })
+    local texts = {}
+    for _, item in ipairs(items) do texts[#texts + 1] = tostring(item.text) end
+    local all = table.concat(texts, "\n")
+    check("меню книги: кнопка описания — ровно «О книге: подробная страница»",
+        all:find("О книге: подробная страница", 1, true) ~= nil
+        and all:find("данные, оглавление", 1, true) == nil, all)
+    check("меню книги: переход к автору", all:find("Перейти к автору", 1, true) ~= nil, all)
+    check("меню книги: переход к циклу", all:find("Перейти к циклу (серии)", 1, true) ~= nil, all)
+    check("меню книги: переход к подборкам книги",
+        all:find("Подборки, в которые входит книга", 1, true) ~= nil, all)
+    check("меню книги: смена полки с текущим значением",
+        all:find("Изменить полку: читаю", 1, true) ~= nil, all)
+    check("меню книги: отметка синхронизации и скачивание",
+        all:find("Отметить для синхронизации", 1, true) ~= nil
+        and all:find("Скачать книгу", 1, true) ~= nil, all)
+end
+
+do
+    -- скачанная книга: то же полное меню плюс открыть/настройки/удалить
+    local path = Storage:tmpRoot() .. "/at_test_908.fb2"
+    local f = io.open(path, "wb") f:write("fb2") f:close()
+    Storage:saveWork({ id = "908", title = "Скачанная", author = "Тест Автор",
+        path = path, in_library_state = "Reading" }, true)
+    local items = plugin:buildDownloadedWorkItems(Storage:getWork("908"))
+    local texts = {}
+    for _, item in ipairs(items) do texts[#texts + 1] = tostring(item.text) end
+    local all = table.concat(texts, "\n")
+    check("меню скачанной книги: полный список действий",
+        all:find("О книге: подробная страница", 1, true) ~= nil
+        and all:find("Перейти к автору", 1, true) ~= nil
+        and all:find("Перейти к циклу (серии)", 1, true) ~= nil
+        and all:find("Подборки, в которые входит книга", 1, true) ~= nil
+        and all:find("Изменить полку: ", 1, true) ~= nil
+        and all:find("Синхронизировать (обновить книгу)", 1, true) ~= nil
+        and all:find("Открыть книгу", 1, true) ~= nil
+        and all:find("Настройки книги", 1, true) ~= nil
+        and all:find("Удалить", 1, true) ~= nil, all)
+    Storage:removeWork("908")
+    os.remove(path)
+end
+
+do
+    -- подменю «Полка книги»: три полки сайта и снятие с библиотеки
+    local shelf_items = plugin:buildWorkShelfItems("910")
+    local texts = {}
+    for _, item in ipairs(shelf_items) do texts[#texts + 1] = tostring(item.text) end
+    local all = table.concat(texts, "\n")
+    check("полка книги: три полки сайта и «убрать из библиотеки»",
+        all:find("«Читаю»", 1, true) ~= nil and all:find("«Отложено»", 1, true) ~= nil
+        and all:find("«Прочитанные»", 1, true) ~= nil
+        and all:find("Убрать из библиотеки сайта", 1, true) ~= nil, all)
+end
+
+do
+    -- окно подборки: кнопка автора и описание без авто-закрытия
+    local state = {
+        collection_id = 2, title = "С автором", rows = {},
+        sort = "added_desc", page = 1, loaded_pages = 1,
+        description = "Описание тестовой подборки.",
+        author_login = "testauthor", author_name = "Тест Автор",
+    }
+    local items = plugin:buildCollectionItems(state)
+    local texts = {}
+    for _, item in ipairs(items) do texts[#texts + 1] = tostring(item.text) end
+    local all = table.concat(texts, "\n")
+    check("окно подборки: есть переход к автору подборки",
+        all:find("Страница автора подборки — Тест Автор", 1, true) ~= nil, all)
+    for _, item in ipairs(items) do
+        if tostring(item.text):find("Описание подборки", 1, true) then
+            stub_uimanager._window_stack = {}
+            item.callback()
+            local shown = stub_uimanager._window_stack[#stub_uimanager._window_stack]
+            check("описание подборки: окно без таймаута — не исчезает само",
+                shown ~= nil and shown.text ~= nil and shown.timeout == nil,
+                tostring(shown and shown.timeout))
+        end
+    end
+end
+
+group("Lossless: \\uXXXX-эскейпы и emojione-смайлы")
+
+do
+    local html_reader = [==[workId: 623310,
+        workForm: "Tale",
+        authorName: 'Александр \u0027\u0027Котобус\u0027\u0027 Горбов',
+        workTitle: "\u0425\u0442\u043E\u043D\u044C \u043C\u043E\u0445\u043D\u0430\u0442\u044B\u0439",
+        chapters: [{"id": 5962591, "title": "Глава 1", "textLength": 1000}]]==]
+    local parsed = ATUtils.parseReaderIndex(html_reader)
+    check("readerIndex: \\u0027 в имени автора декодирован («странные наборы символов» больше не попадают в имя файла)",
+        parsed.authorName == "Александр ''Котобус'' Горбов", tostring(parsed.authorName))
+    check("readerIndex: название с \\uXXXX декодировано",
+        parsed.workTitle == "Хтонь мохнатый", tostring(parsed.workTitle))
+    check("extractJSField: одинарные кавычки тоже расшифровываются",
+        ATUtils.extractJSField("a: 1, authorName: 'Иванов \\u0027Лёха\\u0027', b: 2", "authorName")
+            == "Иванов 'Лёха'",
+        tostring(ATUtils.extractJSField("a: 1, authorName: 'Иванов \\u0027Лёха\\u0027', b: 2", "authorName")))
+
+    local smiley = "\240\159\153\130"  -- 🙂 U+1F642
+    check("htmlToText: emojione-смайл заменён alt-текстом",
+        ATWebParse.htmlToText('<p>Погода <img class="emojione" alt="'
+            .. smiley .. '" src="/distCommon/emojione/assets/N/png/64/1f642.png"> хорошая</p>')
+            == "Погода 🙂 хорошая")
+    local nodes = ATHTMLParser.parse('<p><img class="emojione" alt="' .. smiley .. '" src="/e.png"></p>')
+    check("ATHTMLParser: emojione → текстовый узел",
+        type(nodes[1].childNodes[1]) == "string" and nodes[1].childNodes[1] == smiley,
+        tostring(type(nodes[1] and nodes[1].childNodes and nodes[1].childNodes[1])))
+    local nodes2 = ATHTMLParser.parse('<p><img src="https://x/y.jpg"></p>')
+    check("ATHTMLParser: обычная картинка не превращается в текст",
+        type(nodes2[1].childNodes[1]) == "table" and nodes2[1].childNodes[1].name == "IMG")
+    local ann = FB2Builder:buildAnnotation('<p>Ура <img class="emojione" alt="' .. smiley .. '" src="/e.png"></p>')
+    local ann_xml = ann and ann:xml() or ""
+    check("FB2: аннотация с emojione сохраняет смайл, картинка не подставляется",
+        ann_xml:find(smiley, 1, true) ~= nil and ann_xml:find("<image", 1, true) == nil, ann_xml)
+end
+
+group("Синхронизация: пропуск неизменённых книг (lastModificationTime)")
+
+do
+    local Client = require("AuthorTodayClient")
+    local orig = {
+        details = Client.getWorkDetails, fb2 = Client.downloadWorkFB2,
+        reader = Client.fetchReaderPage, chapter = Client.fetchChapter,
+        image = Client.downloadImage,
+    }
+    local calls = { fb2 = 0, chapters = 0 }
+    local remote_stamp = "2026-11-30T02:00:17.357Z"
+    local function stub_details(_, id)
+        return { ok = true, details = {
+            id = tonumber(id), title = "Серверная книга", authorFIO = "Тест Автор",
+            workForm = "Novel", tags = {}, lastModificationTime = remote_stamp,
+            chapters = { { id = 11, title = "Глава 1", textLength = 1000 } },
+        } }
+    end
+    Client.ensureApiToken = function() return { ok = true } end
+    Client.getWorkDetails = stub_details
+    Client.downloadWorkFB2 = function(_, _, without_images)
+        calls.fb2 = calls.fb2 + 1
+        return { ok = true, data = "<?xml version=\"1.0\"?><FictionBook>серверная fb2</FictionBook>" }
+    end
+    Client.fetchChapter = function()
+        calls.chapters = calls.chapters + 1
+        return { ok = true, html = "<p>глава</p>" }
+    end
+    Client.downloadImage = function() return { ok = false, error = "no images" } end
+
+    -- файл прошлой синхронизации (настоящий, чтобы проверка «файл на месте» прошла)
+    local prev_path = Storage:tmpRoot() .. "/at_test_991_prev.fb2"
+    local f = io.open(prev_path, "wb") f:write("fb2") f:close()
+    Storage:saveWork({
+        id = "991", title = "Серверная книга", author = "Тест Автор",
+        path = prev_path, server_built = true, chapters = {},
+        server_without_images = true,
+        last_modification_time = "2026-11-30T02:00:17.357Z",
+    }, true)
+
+    local stats = { updated = 0, fresh = 0, unchanged = 0, failed = 0 }
+    local ok, err = plugin:syncOneWork({ id = "991", title = "Серверная книга" }, stats)
+    check("неизменённая книга не скачивается заново (счёт «без изменений»)",
+        ok and stats.unchanged == 1 and calls.fb2 == 0 and calls.chapters == 0,
+        ("ok=%s unchanged=%s fb2=%s err=%s"):format(tostring(ok),
+            tostring(stats.unchanged), tostring(calls.fb2), tostring(err)))
+
+    -- изменившаяся дата изменения — книга качается
+    remote_stamp = "2026-12-01T00:00:00.0000000Z"
+    stats = { updated = 0, fresh = 0, unchanged = 0, failed = 0 }
+    ok, err = plugin:syncOneWork({ id = "991", title = "Серверная книга" }, stats)
+    check("изменившаяся книга скачивается (счёт «обновлено»)",
+        ok and stats.updated == 1 and calls.fb2 == 1,
+        ("ok=%s updated=%s fb2=%s err=%s"):format(tostring(ok),
+            tostring(stats.updated), tostring(calls.fb2), tostring(err)))
+    local manifest = Storage:getWork("991")
+    check("манифест обновлённой книги хранит lastModificationTime",
+        manifest ~= nil and manifest.last_modification_time == "2026-12-01T00:00:00.0000000Z",
+        tostring(manifest and manifest.last_modification_time))
+    check("манифест хранит параметр withoutImages серверной FB2",
+        manifest ~= nil and manifest.server_without_images == true)
+
+    -- \uXXXX-артефакт старой версии в манифесте — принудительная перекачка
+    remote_stamp = "2026-11-30T02:00:17.357Z"
+    Storage:saveWork({
+        id = "992", title = "Серверная книга", path = prev_path,
+        author = "Александр \\u0027\\u0027Котобус\\u0027\\u0027 Горбов",
+        server_built = true, chapters = {}, server_without_images = true,
+        last_modification_time = "2026-11-30T02:00:17.357Z",
+    }, true)
+    stats = { updated = 0, fresh = 0, unchanged = 0, failed = 0 }
+    ok, err = plugin:syncOneWork({ id = "992", title = "Серверная книга" }, stats)
+    check("манифест с \\uXXXX-артефактами перекачивается (чистое имя файла)",
+        ok and stats.updated == 1 and calls.fb2 == 2,
+        ("ok=%s updated=%s fb2=%s err=%s"):format(tostring(ok),
+            tostring(stats.updated), tostring(calls.fb2), tostring(err)))
+
+    -- собранная из глав книга без даты (cookie-режим) и без новых глав — пропуск
+    local prev2_path = Storage:tmpRoot() .. "/at_test_993_prev.fb2"
+    f = io.open(prev2_path, "wb") f:write("fb2") f:close()
+    Storage:saveWork({
+        id = "993", title = "Книга из глав", author = "Тест Автор",
+        path = prev2_path, chapters = { { id = 21, title = "Глава 1" } },
+        built_add_cover = true, built_add_images = false,
+        last_modification_time = "2026-11-30T02:00:17.357Z",
+    }, true)
+    Client.getWorkDetails = function() return { ok = false, error = "нет API" } end
+    Client.fetchReaderPage = function(_, id)
+        -- cookie-режим: страница ридера без дат изменения книги
+        return { ok = true, html = [==[workId: 993,
+            workForm: "Novel",
+            authorName: 'Тест Автор',
+            workTitle: "Книга из глав",
+            chapters: [{"id": 21, "title": "Глава 1", "textLength": 1000}]]==] }
+    end
+    stats = { updated = 0, fresh = 0, unchanged = 0, failed = 0 }
+    ok, err = plugin:syncOneWork({ id = "993", title = "Книга из глав" }, stats)
+    check("книга из глав без новых глав не пересобирается (счёт «без изменений»)",
+        ok and stats.unchanged == 1 and calls.fb2 == 2 and calls.chapters == 0,
+        ("ok=%s unchanged=%s fb2=%s err=%s"):format(tostring(ok),
+            tostring(stats.unchanged), tostring(calls.fb2), tostring(err)))
+
+    -- юнит-проверки workUnchangedSince (файл пересоздаём: предыдущие прогоны
+    -- могли удалить его при переименовании скачанной книги)
+    f = io.open(prev_path, "wb") f:write("fb2") f:close()
+    local details_u = { lastModificationTime = "2026-11-30T02:00:17.357Z" }
+    local prev_u = { path = prev_path, last_modification_time = "2026-11-30T02:00:17.357Z",
+        server_built = true, server_without_images = true }
+    check("workUnchangedSince: равные даты → пропуск",
+        plugin:workUnchangedSince(prev_u, details_u, true, "incremental", true, false) == true)
+    check("workUnchangedSince: сервер новее → скачать",
+        plugin:workUnchangedSince(prev_u, { lastModificationTime = "2026-12-01T00:00:00Z" },
+            true, "incremental", true, false) == false)
+    check("workUnchangedSince: полная перекачка → скачать",
+        plugin:workUnchangedSince(prev_u, details_u, true, "full", true, false) == false)
+    check("workUnchangedSince: файл удалён → скачать",
+        plugin:workUnchangedSince({ path = "/tmp/at_no_such_file.fb2",
+            last_modification_time = "2026-11-30T02:00:17.357Z", server_without_images = true },
+            details_u, true, "incremental", true, false) == false)
+    check("workUnchangedSince: сменились настройки картинок → скачать",
+        plugin:workUnchangedSince(prev_u, details_u, true, "incremental", true, true) == false)
+
+    -- очистка
+    Storage:removeWork("991") Storage:removeWork("992") Storage:removeWork("993")
+    pcall(os.remove, prev_path) pcall(os.remove, prev2_path)
+    local written = Storage:getWork("991")
+    if written and written.path then pcall(os.remove, written.path) end
+    written = Storage:getWork("992")
+    if written and written.path then pcall(os.remove, written.path) end
+    Client.getWorkDetails, Client.downloadWorkFB2 = orig.details, orig.fb2
+    Client.fetchReaderPage, Client.fetchChapter, Client.downloadImage =
+        orig.reader, orig.chapter, orig.image
 end
 
 -- ------------------------------------------------------------------

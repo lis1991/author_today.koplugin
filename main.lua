@@ -419,6 +419,12 @@ function AuthorToday:renderMenu()
             text = _("← Назад"),
             callback = function() self:popMenu() end,
         }
+        -- по требованию пользователя: в каждом меню, кроме главного, кроме
+        -- «назад» есть кнопка возврата на главную страницу плагина
+        items[#items + 1] = {
+            text = _("На главную"),
+            callback = function() self:showMainMenu() end,
+        }
     else
         items[#items + 1] = {
             text = _("Закрыть Author.Today"),
@@ -1324,25 +1330,205 @@ function AuthorToday:ongoingRepairItem(view)
                     return
                 end
                 -- кеш библиотеки и манифест: чтобы списки сразу показали «Читаю»
-                local cache = Storage:read("library_cache")
-                if cache and type(cache.works) == "table" then
-                    for _, work in ipairs(cache.works) do
-                        if tostring(work.id) == work_id then
-                            work.inLibraryState = "Reading"
-                        end
-                    end
-                    Storage:write("library_cache", cache)
-                end
-                local manifest = Storage:getWork(work_id)
-                if manifest then
-                    manifest.in_library_state = "Reading"
-                    Storage:saveWork(manifest)
-                end
+                self:updateWorkShelfState(work_id, "Reading")
                 self:refreshMenu()
                 showInfo(_("Книга возвращена в «Читаю»."), 4)
             end)
         end,
     }
+end
+
+-- ------------------------------------------------------------------
+-- Навигация и полка книги (общий блок меню книги)
+-- ------------------------------------------------------------------
+
+--[[
+Полный список действий в меню каждой книги — где бы оно ни открывалось
+(библиотека, список скачанных, окно цикла/подборки/список автора) —
+по требованию пользователя включает и кнопки перехода:
+  - к автору книги (authorUserName из details, запасной путь — страница книги);
+  - к циклу (серии) книги;
+  - к подборкам, в которые входит книга (/work/{id}/collections);
+  - изменение полки на любую другую (Reading/Saved/Finished/убрать).
+Кнопки идут после строки «О книге: подробная страница», перед действиями
+скачивания. Данные для переходов берутся из сети только если их нет локально
+(манифест/кеш библиотеки).
+]]
+
+-- Полки для «Изменить полку»: три полки сайта + снятие с полок («None»
+-- — сервер удаляет книгу из библиотеки). Локальная полка «Отмеченные»
+-- (selected_works) сюда не входит — ею управляют отметки синхронизации.
+local WORK_SHELF_CHOICES = {
+    { value = "Reading",  label = SHELF_LABELS.Reading },
+    { value = "Saved",    label = SHELF_LABELS.Saved },
+    { value = "Finished", label = SHELF_LABELS.Finished },
+    { value = "None",     label = _("Убрать из библиотеки сайта") },
+}
+
+function AuthorToday:buildWorkNavigationItems(lib_work)
+    local work_id = tostring(lib_work.id)
+    local items = {}
+
+    items[#items + 1] = {
+        text = _("Перейти к автору"),
+        callback = function()
+            networkJob(function()
+                Trapper:info(_("Author.Today: поиск автора книги…"))
+                local login
+                local details_result = Client:getWorkDetails(work_id)
+                if details_result.ok and details_result.details.authorUserName then
+                    login = details_result.details.authorUserName
+                else
+                    local web_result = Client:getWorkWebPage(work_id)
+                    if web_result.ok then login = web_result.web.author_login end
+                end
+                Trapper:reset()
+                if login and login ~= "" then
+                    self:openAuthorWindow(login)
+                else
+                    showError(_("Не удалось определить автора книги."), 6)
+                end
+            end)
+        end,
+    }
+
+    items[#items + 1] = {
+        text = _("Перейти к циклу (серии)"),
+        callback = function()
+            -- серия известна локально (манифест/кеш) — без сетевых запросов
+            local manifest = Storage:getWork(work_id)
+            local series_id = lib_work.seriesId
+                or (manifest and manifest.series_id) or nil
+            local series_title = lib_work.seriesTitle
+                or (manifest and manifest.series_title) or nil
+            if series_id then
+                self:openCycleWindow(series_id, series_title, work_id)
+                return
+            end
+            networkJob(function()
+                Trapper:info(_("Author.Today: поиск цикла книги…"))
+                local found_id, found_title
+                local details_result = Client:getWorkDetails(work_id)
+                if details_result.ok then
+                    found_id = details_result.details.seriesId
+                    found_title = details_result.details.seriesTitle
+                end
+                if not found_id then
+                    local web_result = Client:getWorkWebPage(work_id)
+                    if web_result.ok then
+                        found_id = web_result.web.series_id
+                        found_title = web_result.web.series_title
+                    end
+                end
+                Trapper:reset()
+                if found_id then
+                    self:openCycleWindow(found_id, found_title, work_id)
+                else
+                    showInfo(_("У этой книги нет цикла."), 4)
+                end
+            end)
+        end,
+    }
+
+    items[#items + 1] = {
+        text = _("Подборки, в которые входит книга"),
+        callback = function()
+            networkJob(function()
+                Trapper:info(_("Author.Today: загрузка подборок книги…"))
+                local result = Client:getWorkCollectionsPage(work_id)
+                Trapper:reset()
+                if not result.ok then
+                    showError(result.error, 6)
+                    return
+                end
+                if not (result.cards and result.cards.collections
+                        and #result.cards.collections > 0) then
+                    showInfo(_("Книга не входит ни в одну подборку."), 5)
+                    return
+                end
+                self:openSubmenu(
+                    T(_("Подборки с книгой «%1»"), lib_work.title or work_id),
+                    function()
+                        return self:buildCollectionCardItems(result.cards)
+                    end)
+            end)
+        end,
+    }
+
+    items[#items + 1] = {
+        text = T(_("Изменить полку: %1"),
+            self:workShelfShortLabel(work_id, lib_work.inLibraryState)),
+        callback = function()
+            self:openSubmenu(T(_("Полка книги — %1"), lib_work.title or work_id),
+                function()
+                    return self:buildWorkShelfItems(work_id, lib_work.inLibraryState)
+                end)
+        end,
+    }
+
+    return items
+end
+
+-- Текущая полка книги: аргумент меню → манифест → кеш библиотеки.
+-- current — состояние из строки списка (lib_work.inLibraryState), если кеша нет.
+function AuthorToday:resolveWorkLibraryState(work_id, current)
+    if current then return current end
+    local manifest = Storage:getWork(work_id)
+    if manifest and manifest.in_library_state then return manifest.in_library_state end
+    local cache = Storage:read("library_cache")
+    if cache and type(cache.works) == "table" then
+        for _, work in ipairs(cache.works) do
+            if tostring(work.id) == work_id then return work.inLibraryState end
+        end
+    end
+    return nil
+end
+
+function AuthorToday:workShelfShortLabel(work_id, current)
+    local state = self:resolveWorkLibraryState(work_id, current)
+    local label = shelfShortLabel(state)
+    return label or _("нет полки")
+end
+
+-- Подменю «Полка книги»: выбор меняет полку на сайте и обновляет локальные
+-- данные; меню остаётся открытым — видно, что маркер переехал.
+function AuthorToday:buildWorkShelfItems(work_id, current)
+    return self:radioItems(WORK_SHELF_CHOICES, self:resolveWorkLibraryState(work_id, current),
+        function(state) self:setWorkShelf(work_id, state) end,
+        function() self:refreshMenu() end)
+end
+
+function AuthorToday:setWorkShelf(work_id, state)
+    networkJob(function()
+        local result = Client:setLibraryState({ work_id }, state)
+        Trapper:reset()
+        if not result.ok then
+            showError(result.error or _("Не удалось изменить полку"), 6)
+            return
+        end
+        -- «None» — книга снята с полок сайта (из локального кеша тоже уходит)
+        self:updateWorkShelfState(work_id, state == "None" and nil or state)
+        self:refreshMenu()
+        showInfo(T(_("Полка изменена: %1"), state == "None"
+            and _("убрана из библиотеки сайта")
+            or (shelfShortLabel(state) or tostring(state))), 4)
+    end)
+end
+
+-- Обновляет полку книги в кеше библиотеки и манифесте (без сети).
+function AuthorToday:updateWorkShelfState(work_id, state)
+    local cache = Storage:read("library_cache")
+    if cache and type(cache.works) == "table" then
+        for _, work in ipairs(cache.works) do
+            if tostring(work.id) == work_id then work.inLibraryState = state end
+        end
+        Storage:write("library_cache", cache)
+    end
+    local manifest = Storage:getWork(work_id)
+    if manifest then
+        manifest.in_library_state = state
+        Storage:saveWork(manifest)
+    end
 end
 
 -- Общие действия над книгой: меню книги, «О книге», окна циклов/подборок/
@@ -1381,18 +1567,25 @@ function AuthorToday:buildWorkActionItems(lib_work)
     return items
 end
 
--- Действия над одной книгой из браузера библиотеки.
+-- Меню одной книги — единый для всех списков, где бы книга ни открылась
+-- (библиотека, окно цикла/подборки/автора, список скачанных): полный список
+-- действий — «О книге», переходы к автору/циклу/подборкам, смена полки,
+-- скачивание, отметка, действия скачанной книги.
 function AuthorToday:buildLibraryWorkItems(lib_work)
     local items = {}
 
-    -- сводка о книге вынесена на отдельную страницу «О книге» (по требованию
-    -- пользователя: первая строка меню — кнопка перехода, «с кнопкой назад»)
+    -- страница «О книге» — первая строка меню (по требованию пользователя)
     items[#items + 1] = {
-        text = _("О книге: подробная страница (данные, оглавление, цикл, статистика)"),
+        text = _("О книге: подробная страница"),
         callback = function()
             self:openBookInfoPage(lib_work)
         end,
     }
+
+    -- переходы: автор, цикл, подборки, полка (полный список — в каждом меню книги)
+    for _, item in ipairs(self:buildWorkNavigationItems(lib_work)) do
+        items[#items + 1] = item
+    end
 
     -- возврат онгоинга в «Читаю» (книги, помеченные прочитанными раньше)
     local view = enrichWork(lib_work)
@@ -1456,6 +1649,68 @@ local function authorSheets(size)
     size = tonumber(size)
     if not size or size <= 0 then return nil end
     return (string.format("%.2f", size / 40000):gsub("%.", ","))
+end
+
+--[[
+Объём книги в человеко-читаемом виде (по требованию пользователя):
+  1…999          — «123 зн.»;
+  1000…999999    — «1к зн.» … «999к зн.» (целые тысячи);
+  1000000…       — «1м зн.» … «999м зн.» (целые миллионы).
+Сопутствующий формат — авторские листы (см. authorSheets).
+]]
+local function formatCharCount(size)
+    size = tonumber(size)
+    if not size or size <= 0 then return nil end
+    if size >= 1000000 then
+        return tostring(math.floor(size / 1000000)) .. "м зн."
+    elseif size >= 1000 then
+        return tostring(math.floor(size / 1000)) .. "к зн."
+    end
+    return tostring(math.floor(size)) .. " зн."
+end
+
+-- Объём в двух форматах: «312к зн. (7,82 а.л.)» — компактное число знаков
+-- плюс авторские листы; без а.л., если размер неизвестен. sheets — готовое
+-- значение из парсера сайта (строкой или числом), иначе считается из размера.
+local function sizeLabel(size, sheets)
+    local chars = formatCharCount(size)
+    if not chars then return nil end
+    local sheets_text
+    if type(sheets) == "number" then
+        -- на сайте десятичная запятая — как в authorSheets
+        sheets_text = (string.format("%.2f", sheets):gsub("%.", ","))
+    else
+        sheets_text = sheets and tostring(sheets) or authorSheets(size)
+    end
+    if sheets_text then return chars .. T(_(" (%1 а.л.)"), sheets_text) end
+    return chars
+end
+
+-- Разбивает сводку на несколько строк меню (один факт — одна строка).
+-- KOReader обрезает длинную строку пункта меню (высота пункта ограничена),
+-- поэтому объединённая через «•» строка «не влезает»: разбиваем на отдельные
+-- короткие пункты того же меню — без подменю и без потери информации.
+local function pushInfoRows(items, ...)
+    for index = 1, select("#", ...) do
+        local part = select(index, ...)
+        if part and part ~= "" then items[#items + 1] = infoItem(tostring(part)) end
+    end
+end
+
+-- Теги в несколько строк: по три тега на строку, первая строка с префиксом.
+local function pushTagRows(items, tags)
+    if type(tags) ~= "table" or #tags == 0 then return end
+    local chunk, first = {}, true
+    for index, tag in ipairs(tags) do
+        chunk[#chunk + 1] = tostring(tag)
+        if #chunk == 3 or index == #tags then
+            items[#items + 1] = infoItem(first
+                and _("Теги: ") .. table.concat(chunk, ", ")
+                or table.concat(chunk, ", "))
+            first = false
+            chunk = {}
+        end
+    end
 end
 
 -- Доступ из данных API: isPurchased/price (₽ на устройствах может не
@@ -1536,7 +1791,8 @@ function AuthorToday:workRowMenuItem(row, prefix)
     local shelf = shelfShortLabel(lib_work.inLibraryState)
     if shelf then suffix = suffix .. " • " .. shelf end
     if lib_work.isFinished == false then suffix = suffix .. " • онгоинг" end
-    if row.size then suffix = suffix .. T(_(" • %1 зн."), row.size) end
+    -- объём в двух форматах (знаки человеко-читаемо + а.л.)
+    if row.size then suffix = suffix .. " • " .. (sizeLabel(row.size, row.sheets) or tostring(row.size)) end
     return {
         text = label .. suffix,
         callback = function()
@@ -1641,7 +1897,9 @@ function AuthorToday:buildBookInfoItems(info)
     local d, web, st = info.details, info.web, info.stats
     local items = {}
 
-    -- форма / статус / доступ
+    -- форма / статус / доступ: один факт — одна строка (длинные объединённые
+    -- строки обрезаются KOReader'ом — по требованию пользователя разбиваем,
+    -- не урезая информацию и не создавая подменю)
     local form = d and d.workForm and workFormLabel(d.workForm) or nil
     local status_line
     if d and d.isFinished ~= nil then
@@ -1649,29 +1907,31 @@ function AuthorToday:buildBookInfoItems(info)
     elseif web and web.status then
         status_line = web.status
     end
-    local line1 = joinedInfo(
+    pushInfoRows(items,
         form and T(_("Форма: %1"), form) or (web and web.genres and T(_("Форма/жанры: %1"), web.genres)),
         status_line and T(_("Статус: %1"), status_line),
         accessLabelOfDetails(d) or (web and web.access and T(_("Доступ: %1"), web.access))
     )
-    items[#items + 1] = infoItem(line1 or _("Данные книги появятся после обновления."))
+    if #items == 0 then
+        items[#items + 1] = infoItem(_("Данные книги появятся после обновления."))
+    end
 
-    -- даты: публикация, завершение, обновление
+    -- даты: публикация, завершение, обновление (тоже по строке на факт)
     local published = web and web.published_time
     local finish = d and d.finishTime or (web and web.finish_time)
     local updated = (d and (d.lastUpdateTime or d.lastModificationTime)) or nil
-    local line2 = joinedInfo(
+    pushInfoRows(items,
         published and T(_("Опубликовано: %1"), formatIsoDate(published) or published),
         (d and d.isFinished == false) and _("дата завершения: — (книга не завершена)")
             or (finish and T(_("Весь текст опубликован: %1"), formatIsoDate(finish) or finish)),
         updated and T(_("Обновлено: %1"), formatIsoDate(updated) or updated)
     )
-    if line2 then items[#items + 1] = infoItem(line2) end
 
     -- чтение в библиотеке: когда добавлена, когда читали, прогресс с сервера
-    -- (то, что раньше было в сводке меню книги; источник — кеш библиотеки)
+    -- (то, что раньше было в сводке меню книги; источник — кеш библиотеки);
+    -- раньше это была одна строка — не влезала, теперь по строке на факт
     local view = info.view
-    local reading_line = joinedInfo(
+    pushInfoRows(items,
         view.addedToLibraryTime and T(_("В библиотеке с %1"),
             formatIsoDate(view.addedToLibraryTime) or view.addedToLibraryTime),
         view.lastReadTime and T(_("Последнее чтение: %1"),
@@ -1679,32 +1939,29 @@ function AuthorToday:buildBookInfoItems(info)
         tonumber(view.lastChapterProgress) and view.lastChapterProgress > 0
             and T(_("Прогресс на сервере: %1%"), math.floor(view.lastChapterProgress))
     )
-    if reading_line then items[#items + 1] = infoItem(reading_line) end
 
-    -- размер
+    -- размер: два формата — количество знаков (человеко-читаемое) и а.л.
     local size = d and tonumber(d.textLength) or (web and web.size)
     if size then
+        local size_label = T(_("Размер: %1"), formatCharCount(size) or tostring(size))
         local sheets = authorSheets(size)
-        local size_line = T(_("Размер: %1 зн."), size)
-        if sheets then size_line = size_line .. T(_(" (%1 а.л.)"), sheets) end
-        items[#items + 1] = infoItem(size_line)
+        if sheets then size_label = size_label .. T(_(" (%1 а.л.)"), sheets) end
+        items[#items + 1] = infoItem(size_label)
     end
 
-    -- теги
+    -- теги: в несколько строк (по три тега), без урезания
     local tags = (d and d.tags and #d.tags > 0 and d.tags)
         or (web and web.tags and #web.tags > 0 and web.tags)
-    if tags then
-        items[#items + 1] = infoItem(_("Теги: ") .. table.concat(tags, ", "))
-    end
+    if tags then pushTagRows(items, tags) end
 
-    -- лайки/комментарии/награды/рецензии/подборки/просмотры
+    -- лайки/комментарии/награды/рецензии/подборки/просмотры — по строке на факт
     local likes = d and tonumber(d.likeCount) or (web and web.likes)
     local comments = d and tonumber(d.commentCount)
     local rewards = d and tonumber(d.rewardCount)
     local reviews = d and tonumber(d.reviewCount) or (web and web.reviews_count)
     local in_collections = d and tonumber(d.collectionCount) or (web and web.collections_count)
     local views = web and web.views
-    local counters = joinedInfo(
+    pushInfoRows(items,
         likes and T(_("Нравится: %1"), likes),
         comments and T(_("Комментарии: %1"), comments),
         rewards and rewards > 0 and T(_("Награды: %1"), rewards),
@@ -1712,21 +1969,25 @@ function AuthorToday:buildBookInfoItems(info)
         in_collections and T(_("В подборках: %1"), in_collections),
         views and T(_("Просмотры: %1"), views)
     )
-    if counters then items[#items + 1] = infoItem(counters) end
 
     -- статистика чтения (вкладка «Статистика» страницы книги): «Добавили
     -- в библиотеку», «Читаю / слушаю», «Отложено на потом», «Прочитано»,
-    -- «Скачали» (только страница книги). Недоступно — честная строка.
-    local stats_line = joinedInfo(
-        st and st.library_count and T(_("в библиотеках: %1"), st.library_count),
-        st and st.reading_count and T(_("читают: %1"), st.reading_count),
-        st and st.saved_count and T(_("отложено: %1"), st.saved_count),
-        st and st.finished_count and T(_("прочитано: %1"), st.finished_count),
-        web and web.downloaded and T(_("скачали: %1"), web.downloaded)
-    )
-    items[#items + 1] = infoItem(stats_line
-        and T(_("Статистика чтения — %1"), stats_line)
-        or _("Статистика чтения недоступна (сайт не отдал данные)."))
+    -- «Скачали» (только страница книги). Тоже по строке на факт.
+    local stat_rows = {}
+    if st then
+        if st.library_count then stat_rows[#stat_rows + 1] = T(_("в библиотеках: %1"), st.library_count) end
+        if st.reading_count then stat_rows[#stat_rows + 1] = T(_("читают: %1"), st.reading_count) end
+        if st.saved_count then stat_rows[#stat_rows + 1] = T(_("отложено: %1"), st.saved_count) end
+        if st.finished_count then stat_rows[#stat_rows + 1] = T(_("прочитано: %1"), st.finished_count) end
+    end
+    if web and web.downloaded then stat_rows[#stat_rows + 1] = T(_("скачали: %1"), web.downloaded) end
+    if #stat_rows > 0 then
+        for index, row in ipairs(stat_rows) do
+            items[#items + 1] = infoItem(index == 1 and T(_("Статистика чтения — %1"), row) or row)
+        end
+    else
+        items[#items + 1] = infoItem(_("Статистика чтения недоступна (сайт не отдал данные)."))
+    end
 
     -- цикл
     local series_id = d and d.seriesId or (web and web.series_id)
@@ -1820,7 +2081,8 @@ function AuthorToday:buildBookTOCItems(info)
     for index, chapter in ipairs(chapters) do
         local parts = { T(_("%1. %2"), index, chapter.title or "") }
         if tonumber(chapter.textLength) then
-            parts[#parts + 1] = T(_("%1 зн."), chapter.textLength)
+            -- объём главы человеко-читаемо (к/м зн. — как у размера книги)
+            parts[#parts + 1] = formatCharCount(chapter.textLength)
         end
         if chapter.isDraft == true then parts[#parts + 1] = _("черновик") end
         if chapter.isAvailable == false then parts[#parts + 1] = _("недоступна") end
@@ -1870,7 +2132,9 @@ function AuthorToday:openCycleWindow(series_id, series_title, current_work_id)
         local title = series.title or series_title or T(_("Цикл №%1"), series_id)
         self:openSubmenu(T(_("Цикл — %1"), title), function()
             local items = {}
-            local meta_line = joinedInfo(
+            -- по требованию пользователя: 2-я строка меню цикла не влезала —
+            -- разбиваем сводку на отдельные строки (по строке на факт)
+            pushInfoRows(items,
                 series.status and T(_("Статус: %1"), series.status),
                 series.published_time and T(_("Опубликован: %1"),
                     formatIsoDate(series.published_time) or series.published_time),
@@ -1878,7 +2142,9 @@ function AuthorToday:openCycleWindow(series_id, series_title, current_work_id)
                     formatIsoDate(series.updated_time) or series.updated_time),
                 T(_("Книг в цикле: %1"), #series.works)
             )
-            if meta_line then items[#items + 1] = infoItem(meta_line) end
+            if #items == 0 then
+                items[#items + 1] = infoItem(T(_("Книг в цикле: %1"), #series.works))
+            end
             if series.description and series.description ~= "" then
                 items[#items + 1] = {
                     text = _("Описание цикла (показать)"),
@@ -2000,6 +2266,9 @@ function AuthorToday:openCollectionWindow(collection_id)
         state.title = result.collection.title
         state.description = result.collection.description
         state.tags = result.collection.tags
+        -- создатель подборки — для кнопки перехода к автору
+        state.author_login = result.collection.author_login
+        state.author_name = result.collection.author_name
         state.rows = result.collection.works
         state.next_page = result.collection.next_page
         state.loaded_pages = 1
@@ -2030,22 +2299,41 @@ end
 
 function AuthorToday:buildCollectionItems(state)
     local items = {}
-    local meta_line = joinedInfo(
+    -- сводка — по строке на факт (длинные строки обрезаются KOReader'ом)
+    pushInfoRows(items,
         state.title and T(_("«%1»"), state.title),
         T(_("Книг загружено: %1"), #state.rows),
         state.loaded_pages > 0 and T(_("страниц: %1"), state.loaded_pages)
     )
-    if meta_line then items[#items + 1] = infoItem(meta_line) end
+    if #items == 0 then
+        items[#items + 1] = infoItem(T(_("Книг загружено: %1"), #state.rows))
+    end
     if state.description and state.description ~= "" then
         items[#items + 1] = {
             text = _("Описание подборки (показать)"),
             callback = function()
-                showInfo(state.description, 0)
+                -- раньше showInfo(…, 0) закрывал окно мгновенно (timeout 0
+                -- признавался «указан» и перекрывал пятисекундный дефолт);
+                -- описание должно оставаться на экране, пока не закроет читатель
+                showTextInfo(state.description)
+            end,
+        }
+    end
+    -- автор (создатель) подборки — по требованию пользователя: в подборках
+    -- и циклах есть кнопка перехода к автору (у цикла она была уже)
+    if state.author_login and state.author_login ~= "" then
+        items[#items + 1] = {
+            text = state.author_name and state.author_name ~= ""
+                and T(_("Страница автора подборки — %1"), state.author_name)
+                or _("Страница автора подборки"),
+            callback = function()
+                self:openAuthorWindow(state.author_login)
             end,
         }
     end
     if state.tags and #state.tags > 0 then
-        items[#items + 1] = infoItem(_("Теги: ") .. table.concat(state.tags, ", "))
+        -- теги подборки в несколько строк (как теги книги на «О книге»)
+        pushTagRows(items, state.tags)
     end
 
     -- сортировка списка (радио-пункт с текущим значением)
@@ -2420,15 +2708,15 @@ function AuthorToday:downloadedWorkActions(work, delete_label, after_delete)
 end
 
 function AuthorToday:buildDownloadedWorkItems(work)
-    local items = self:downloadedWorkActions(work, _("Удалить книгу и кеш"),
-        function() self:popMenu() end) -- назад к списку скачанных (уже без книги)
-    table.insert(items, 2, {
-        text = _("Обновить книгу"),
-        callback = function()
-            self:updateOneWork(work.id)
-        end,
+    -- тот же полный список действий, что и в библиотеке: «О книге», переходы
+    -- к автору/циклу/подборкам, полка, обновление, отметка, открыть/настройки/
+    -- удалить (buildWorkActionItems сам увидит скачанный манифест)
+    return self:buildLibraryWorkItems({
+        id = work.id,
+        title = work.title,
+        authorFIO = work.author,
+        inLibraryState = work.in_library_state,
     })
-    return items
 end
 
 --[[
@@ -2459,11 +2747,6 @@ function AuthorToday:openBook(path, title, already_confirmed)
     if not ok then
         showInfo(_("Не удалось открыть файл: ") .. tostring(path), 4)
     end
-end
-
--- Обновление одной книги (из списка скачанных).
-function AuthorToday:updateOneWork(work_id)
-    self:runSyncJob({ { id = tostring(work_id) } })
 end
 
 -- ------------------------------------------------------------------
@@ -3065,6 +3348,60 @@ function AuthorToday:_bookIsOpen()
     return ok and type(ReaderUI) == "table" and ReaderUI.instance ~= nil
 end
 
+-- Существует ли файл (без чтения содержимого — io.open/close).
+function AuthorToday:fileExists(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local file = io.open(path, "rb")
+    if file then file:close() return true end
+    return false
+end
+
+-- Артефакты старых версий: «\u0027…» в имени автора/названии (эскейпы
+-- JS-строк не декодировались — «странные наборы символов» в имени файла).
+-- Такая запись манифеста считается устаревшей: книга перекачивается,
+-- чтобы получить чистое имя файла и метаданные.
+local function hasRawJSEscapes(text)
+    return type(text) == "string" and text:find("\\u%x%x%x%x") ~= nil
+end
+
+--[[
+Меняется ли книга с прошлой синхронизации? Сверяем lastModificationTime
+(изменение текста/глав книги) с сохранённым при прошлой синхронизации.
+Именно lastModificationTime, а НЕ lastUpdateTime: последний меняется от любой
+активности вокруг книги (комментарии, оценки, просмотры), из-за чего
+законченные, давно не редактировавшиеся книги перекачивались при каждом
+запуске («обновлено 8 из 9»).
+
+Пропуск возможен только если:
+  - обе даты известны и серверная не новее сохранённой;
+  - файл книги на месте (FB2 могли удалить, оставив кеш);
+  - режим обновления не «полная перекачка»;
+  - в манифесте нет \uXXXX-артефактов старых версий (нужно перекачать,
+    чтобы имя файла стало авторским);
+  - состав файла совпадает с текущими настройками: для серверной FB2 —
+    параметр withoutImages (переключение «Картинки в главах» меняет запрос),
+    для собранной из глав — настройки обложки/картинок, с которыми файл
+    собирался последний раз.
+]]
+function AuthorToday:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images)
+    if not prev_entry then return false end
+    if mode == "full" then return false end
+    if hasRawJSEscapes(prev_entry.author) or hasRawJSEscapes(prev_entry.title) then
+        return false
+    end
+    local remote_stamp = ATUtils.parseIsoDate(details.lastModificationTime)
+    local local_stamp = ATUtils.parseIsoDate(prev_entry.last_modification_time)
+    if not remote_stamp or not local_stamp or remote_stamp > local_stamp then
+        return false
+    end
+    if not self:fileExists(prev_entry.path) then return false end
+    if use_server_fb2 then
+        return prev_entry.server_without_images == (not add_images)
+    end
+    return prev_entry.built_add_cover == add_cover
+        and prev_entry.built_add_images == add_images
+end
+
 --[[
 Синхронизирует одну книгу из библиотеки. Возвращает ok, err.
 Запись о книге в манифесте создаётся/обновляется.
@@ -3119,6 +3456,43 @@ function AuthorToday:syncOneWork(lib_work, stats)
         details.chapters = chapters_remote
     end
 
+    -- per-book настройки с глобальным фолбэком (нужны и для проверки пропуска)
+    local add_cover = select(1, Storage:workSetting(work_id, "add_cover"))
+    local add_images = select(1, Storage:workSetting(work_id, "add_images"))
+    local mode = select(1, Storage:workSetting(work_id, "update_mode"))
+
+    local prev_entry = Storage:getWork(work_id)
+    local prev_chapters = (prev_entry and prev_entry.chapters) or {}
+    local use_server_fb2 = not Storage:read("web_mode")
+        and ((prev_entry and prev_entry.server_built) or #prev_chapters == 0)
+
+    -- ---------------------------------------------------------------
+    -- Книга не менялась с прошлой синхронизации: не качаем и не
+    -- пересобираем её заново (законченные и давно не редактировавшиеся
+    -- книги больше не попадают в «обновлено» при каждом запуске).
+    -- Статус чтения при этом синхронизируется как обычно (обе стороны).
+    -- ---------------------------------------------------------------
+    if self:workUnchangedSince(prev_entry, details, use_server_fb2, mode, add_cover, add_images) then
+        Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
+            details.title or lib_work.title or work_id))
+        local current_state = lib_work.inLibraryState
+            or (prev_entry and prev_entry.in_library_state)
+        local pushed = self:syncReadingStatus(work_id, details, prev_entry.path,
+            current_state, prev_entry, lib_work)
+        prev_entry.last_sync = os.time()
+        prev_entry.in_library_state = current_state
+        if details.lastModificationTime then
+            prev_entry.last_modification_time = details.lastModificationTime
+        end
+        if pushed then
+            prev_entry.pushed_percent = pushed.percent
+            prev_entry.pushed_at = pushed.at
+        end
+        Storage:saveWork(prev_entry, true)
+        if stats then stats.unchanged = stats.unchanged + 1 end
+        return true, nil
+    end
+
     -- ---------------------------------------------------------------
     -- Готовая FB2 с сервера (мобильный API): один запрос вместо скачивания
     -- всех глав. Берётся для новых книг и книг, которые уже были серверными;
@@ -3127,13 +3501,8 @@ function AuthorToday:syncOneWork(lib_work, stats)
     -- сама, код ниже (пожелание: «если сервер не дал скачать — делаем
     -- сборку файла сами»).
     -- ---------------------------------------------------------------
-    local prev_entry = Storage:getWork(work_id)
-    local prev_chapters = (prev_entry and prev_entry.chapters) or {}
-    local use_server_fb2 = not Storage:read("web_mode")
-        and ((prev_entry and prev_entry.server_built) or #prev_chapters == 0)
-
     if use_server_fb2 then
-        local without_images = not select(1, Storage:workSetting(work_id, "add_images"))
+        local without_images = not add_images
         Trapper:info(T(_("Author.Today: %1 — скачивание FB2 с сервера"),
             details.title or lib_work.title or work_id))
         local server_fb2 = Client:downloadWorkFB2(work_id, without_images)
@@ -3170,10 +3539,16 @@ function AuthorToday:syncOneWork(lib_work, stats)
                     last_sync = os.time(),
                     chapters = {},          -- главы собраны сервером, локального кеша нет
                     server_built = true,
+                    -- для пропуска неизменённых книг: параметр запроса и дата
+                    -- изменения книги (lastUpdateTime меняется от активности
+                    -- вокруг книги, для решения «качать ли» не годится)
+                    server_without_images = without_images,
+                    last_modification_time = details.lastModificationTime,
                     pushed_percent = pushed and pushed.percent
                         or (prev_entry and prev_entry.pushed_percent),
                     pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
                     work_form = details.workForm,
+                    series_id = details.seriesId,
                     series_title = details.seriesTitle,
                     series_order = details.seriesOrder,
                     tags = details.tags or {},
@@ -3193,11 +3568,6 @@ function AuthorToday:syncOneWork(lib_work, stats)
         end
         -- сервер не отдал файл — тихо переходим к сборке из глав
     end
-
-    -- per-book настройки с глобальным фолбэком
-    local add_cover = select(1, Storage:workSetting(work_id, "add_cover"))
-    local add_images = select(1, Storage:workSetting(work_id, "add_images"))
-    local mode = select(1, Storage:workSetting(work_id, "update_mode"))
 
     -- папка кеша книги (temp): HTML глав и обложка
     local cache_dir = Storage:getWorkCacheDir(work_id)
@@ -3231,6 +3601,44 @@ function AuthorToday:syncOneWork(lib_work, stats)
     local cached_ids = Storage:getCachedChapterIds(work_id)
     local cached_meta = Storage:loadWorkMeta(work_id)
     local to_fetch = ATUtils.diffChapters(chapters_remote, cached_ids, mode, cached_meta)
+
+    -- Все главы уже в кеше и не изменились, файл собран с теми же настройками
+    -- и на месте — пересборка FB2 не нужна: не переписываем файл и не считаем
+    -- книгу «обновлённой» (в cookie-режиме даты книги недоступны, а без
+    -- этого проверки каждая синхронизация помечала все книги обновлёнными).
+    -- ВАЖНО: если дата книги ПОМЕНЯЛАСЬ (аннотацию/название правили без
+    -- изменения глав) — пересобираем, чтобы файл подхватил свежие метаданные,
+    -- поэтому пропуск работает только при неизменной или неизвестной дате.
+    local remote_stamp = ATUtils.parseIsoDate(details.lastModificationTime)
+    local local_stamp = prev_entry and ATUtils.parseIsoDate(prev_entry.last_modification_time) or nil
+    local dates_unknown = remote_stamp == nil or local_stamp == nil
+    local skip_rebuild = #to_fetch == 0 and prev_entry and prev_entry.path
+        and self:fileExists(prev_entry.path)
+        and prev_entry.built_add_cover == add_cover
+        and prev_entry.built_add_images == add_images
+        and not hasRawJSEscapes(prev_entry.author) and not hasRawJSEscapes(prev_entry.title)
+        and (self:workUnchangedSince(prev_entry, details, false, mode, add_cover, add_images)
+            or dates_unknown)
+    if skip_rebuild then
+        Trapper:info(T(_("Author.Today: %1 — без изменений, пропускаем"),
+            details.title or lib_work.title or work_id))
+        local current_state = lib_work.inLibraryState
+            or (prev_entry and prev_entry.in_library_state)
+        local pushed = self:syncReadingStatus(work_id, details, prev_entry.path,
+            current_state, prev_entry, lib_work)
+        prev_entry.last_sync = os.time()
+        prev_entry.in_library_state = current_state
+        if details.lastModificationTime then
+            prev_entry.last_modification_time = details.lastModificationTime
+        end
+        if pushed then
+            prev_entry.pushed_percent = pushed.percent
+            prev_entry.pushed_at = pushed.at
+        end
+        Storage:saveWork(prev_entry, true)
+        if stats then stats.unchanged = stats.unchanged + 1 end
+        return true, nil
+    end
 
     local failed_chapters = {}
     for i, chapter in ipairs(to_fetch) do
@@ -3350,8 +3758,14 @@ function AuthorToday:syncOneWork(lib_work, stats)
         chapters = {},
         pushed_percent = pushed and pushed.percent or (prev_entry and prev_entry.pushed_percent),
         pushed_at = pushed and pushed.at or (prev_entry and prev_entry.pushed_at),
+        -- для пропуска неизменённых книг: дата изменения книги и настройки,
+        -- с которыми файл собран (смена настроек требует пересборки)
+        built_add_cover = add_cover,
+        built_add_images = add_images,
+        last_modification_time = details.lastModificationTime,
         -- поля для фильтров и сортировок браузера библиотеки
         work_form = details.workForm,
+        series_id = details.seriesId,
         series_title = details.seriesTitle,
         series_order = details.seriesOrder,
         tags = details.tags or {},

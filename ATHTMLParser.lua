@@ -158,14 +158,24 @@ function ATHTMLParser.parse(html)
                             i = n + 1
                         end
                     else
-                        local node = {
-                            name = name:upper(),
-                            attributes = parseAttributes(raw:sub(#name + 1)),
-                            childNodes = {},
-                        }
-                        current().childNodes[#current().childNodes + 1] = node
-                        if not VOID_ELEMENTS[lower] and not selfclosing then
-                            stack[#stack + 1] = node
+                        local attributes = parseAttributes(raw:sub(#name + 1))
+                        if lower == "img" and tostring(attributes["class"] or ""):find("emojione", 1, true) then
+                            -- Смайлы сайта: <img class="emojione" alt="🙂" src="/distCommon/…">.
+                            -- Lossless: сам смайл хранится в alt — превращаем картинку
+                            -- обратно в текст. Скачать её нельзя (src относительный),
+                            -- а оставлять вместо смайла заглушку-пустоту — тем более.
+                            local alt = decodeEntities(attributes.alt or "")
+                            if alt ~= "" then append_text(alt) end
+                        else
+                            local node = {
+                                name = name:upper(),
+                                attributes = attributes,
+                                childNodes = {},
+                            }
+                            current().childNodes[#current().childNodes + 1] = node
+                            if not VOID_ELEMENTS[lower] and not selfclosing then
+                                stack[#stack + 1] = node
+                            end
                         end
                     end
                 end
