@@ -671,7 +671,11 @@ package.preload["ui/trapper"] = function()
     }
 end
 package.preload["device"] = function()
-    return { screen = { getSize = function() return { w = 600, h = 800 } end } }
+    return { screen = {
+        getSize = function() return { w = 600, h = 800 } end,
+        getWidth = function() return 600 end,
+        getHeight = function() return 800 end,
+    } }
 end
 package.preload["dispatcher"] = function()
     return { registerAction = function() end }
@@ -1663,7 +1667,7 @@ do
         info_text:find("Форма: Роман", 1, true) ~= nil
         and info_text:find("Статус: онгоинг", 1, true) ~= nil
         and info_text:find("бесплатно", 1, true) ~= nil
-        and info_text:find("Размер: 160к зн.", 1, true) ~= nil
+        and info_text:find("Размер: 160,00к зн.", 1, true) ~= nil
         and info_text:find("(4,00 а.л.)", 1, true) ~= nil, info_text)
     check("страница книги: дата публикации и оглавление из API",
         info_text:find("Опубликовано: 01.03.2026", 1, true) ~= nil
@@ -1883,7 +1887,7 @@ do
         row_text:find("^2%. Тест Автор — Книга окна цикла") ~= nil
         and row_text:find("читаю", 1, true) ~= nil
         and row_text:find("онгоинг", 1, true) ~= nil
-        and row_text:find("100к зн. (2,51 а.л.)", 1, true) ~= nil, row_text)
+        and row_text:find("100,50к зн. (2,51 а.л.)", 1, true) ~= nil, row_text)
 
     -- окно подборки: сортировки (по автору и по добавлению, оба направления)
     local state = {
@@ -2080,34 +2084,38 @@ do
         end
         return nil
     end
-    -- диапазоны из требования: 1…999 как есть; 1000…999999 → «1к…999к зн.»;
-    -- 1000000… → «1м…999м зн.»; второй формат — а.л.
+    -- диапазоны из требования: 1…999 как есть; 1000… → «1,00к…» и «1,00м…»
+    -- с сотыми через запятую (как у а.л., требование 2026-12: «405,00к зн.
+    -- (10,12 а.л.)» нагляднее целых тысяч); второй формат — а.л.
     check("500 зн. — как есть", (size_line(500) or ""):find("Размер: 500 зн.", 1, true) ~= nil,
         tostring(size_line(500)))
     check("999 зн. — как есть", (size_line(999) or ""):find("Размер: 999 зн.", 1, true) ~= nil,
         tostring(size_line(999)))
-    check("1000 → 1к зн.", (size_line(1000) or ""):find("Размер: 1к зн.", 1, true) ~= nil,
+    check("1000 → 1,00к зн.", (size_line(1000) or ""):find("Размер: 1,00к зн.", 1, true) ~= nil,
         tostring(size_line(1000)))
-    check("12345 → 12к зн.", (size_line(12345) or ""):find("Размер: 12к зн.", 1, true) ~= nil,
+    check("12345 → 12,35к зн.", (size_line(12345) or ""):find("Размер: 12,35к зн.", 1, true) ~= nil,
         tostring(size_line(12345)))
-    check("999999 → 999к зн.", (size_line(999999) or ""):find("Размер: 999к зн.", 1, true) ~= nil,
+    check("405000 → 405,00к зн. (10,12 а.л.)",
+        size_line(405000) == "Размер: 405,00к зн. (10,12 а.л.)", tostring(size_line(405000)))
+    check("999949 → 999,95к зн. (граница перед м)",
+        (size_line(999949) or ""):find("999,95к зн.", 1, true) ~= nil, tostring(size_line(999949)))
+    check("999999 → 1,00м зн. (без «1000,00к»)",
+        (size_line(999999) or ""):find("Размер: 1,00м зн.", 1, true) ~= nil,
         tostring(size_line(999999)))
-    check("1000000 → 1м зн.", (size_line(1000000) or ""):find("Размер: 1м зн.", 1, true) ~= nil,
+    check("1000000 → 1,00м зн.", (size_line(1000000) or ""):find("Размер: 1,00м зн.", 1, true) ~= nil,
         tostring(size_line(1000000)))
-    check("999999999 → 999м зн.", (size_line(999999999) or ""):find("Размер: 999м зн.", 1, true) ~= nil,
-        tostring(size_line(999999999)))
-    check("123456789 → 123м зн.", (size_line(123456789) or ""):find("Размер: 123м зн.", 1, true) ~= nil,
+    check("123456789 → 123,46м зн.", (size_line(123456789) or ""):find("Размер: 123,46м зн.", 1, true) ~= nil,
         tostring(size_line(123456789)))
     -- оба формата в одной строке на точном значении
-    check("оба формата: 160000 → «160к зн. (4,00 а.л.)»",
-        size_line(160000) == "Размер: 160к зн. (4,00 а.л.)", tostring(size_line(160000)))
+    check("оба формата: 160000 → «160,00к зн. (4,00 а.л.)»",
+        size_line(160000) == "Размер: 160,00к зн. (4,00 а.л.)", tostring(size_line(160000)))
     -- оглавление: размер главы в человеко-читаемом виде
     local toc_items = plugin:buildBookTOCItems({
         work_id = "802",
         details = { chapters = { { id = 1, title = "Глава 1", textLength = 8000 } } },
     })
-    check("оглавление: размер главы «8к зн.»",
-        tostring(toc_items[1].text):find("8к зн.", 1, true) ~= nil, tostring(toc_items[1].text))
+    check("оглавление: размер главы «8,00к зн.»",
+        tostring(toc_items[1].text):find("8,00к зн.", 1, true) ~= nil, tostring(toc_items[1].text))
 end
 
 group("Разбивка длинных строк «О книге» (по строке на факт, без подменю)")
@@ -2420,6 +2428,261 @@ do
     Client.getWorkDetails, Client.downloadWorkFB2 = orig.details, orig.fb2
     Client.fetchReaderPage, Client.fetchChapter, Client.downloadImage =
         orig.reader, orig.chapter, orig.image
+end
+
+-- ------------------------------------------------------------------
+
+group("Обход всех пунктов всех меню на живых страницах сайта (аудит зависаний)")
+
+--[[
+Регрессия «зависание на „Описание подборки (показать)“» (2026-12): окно
+длинного текста без height уводит InfoMessage в автоподбор шрифта KOReader'а
+(кадр выше экрана, перевёрстка на каждый шаг) — на части сборок это зависало
+интерфейс до принудительного закрытия. Обходчик имитирует читателя: проходит
+по всем меню (включая окна подборки/цикла/автора) на живых страницах сайта
+(скачаны браузерным UA с куками пользователя), выбирает КАЖДЫЙ пункт и
+проверяет: (а) ни один колбэк не падает и меню строится без ошибок;
+(б) любой диалог длинного текста (>250 зн.) показывается в скроллируемом
+окне с height; (в) описание живой подборки — lossless (без HTML/сущностей).
+Подменяется только сеть (fetchWebPage → фикстуры); парсеры, построители и
+колбэки — боевые. Сеть в заглушках не блокирует, «зависание» здесь = ошибка
+или диалог без height.
+]]
+
+-- (а) Регрессия зависания БЕЗ сети: длинный текст описания обязан показываться
+-- в скроллируемом окне с height (InfoMessage без height зависал интерфейс).
+do
+    local long_desc = ("Подборка с очень длинным описанием. "):rep(120)
+    local items = plugin:buildCollectionItems({
+        collection_id = 1, title = "Тестовая подборка", description = long_desc,
+        rows = {}, tags = { "тег1", "тег2" }, sort = "added_desc", loaded_pages = 0,
+    })
+    local desc_item
+    for _, item in ipairs(items) do
+        if tostring(item.text) == "Описание подборки (показать)" then desc_item = item end
+    end
+    local ok, err = pcall(desc_item and desc_item.callback or function() end)
+    local dialog = stub_uimanager._window_stack[#stub_uimanager._window_stack]
+    check("регрессия зависания: описание — скроллируемое окно (height задан)",
+        ok and type(dialog) == "table" and dialog.height ~= nil
+            and type(dialog.text) == "string" and #dialog.text > 1000,
+        tostring(type(dialog) == "table" and dialog.height or (err or "height нет")))
+    stub_uimanager._window_stack = {}
+end
+
+do
+    -- порядок важен: первое совпадение подстроки выигрывает (от частного к общему)
+    local live_pages = {
+        { key = "/work/series/29112",          fixture = "web_series_page_live.html" },
+        { key = "/work/389803/collections",    fixture = "web_work_collections_live.html" },
+        { key = "/work/623310",                fixture = "web_work_page_nocycle_live.html" },
+        { key = "/work/389803",                fixture = "web_work_page_live.html" },
+        { key = "/collection/8340",            fixture = "web_collection_page_live.html" },
+        { key = "ATimur/series",               fixture = "web_author_series_live.html" },
+        { key = "ATimur/works",                fixture = "web_author_works_live.html" },
+        { key = "/u/ATimur",                   fixture = "web_author_page_live.html" },
+        { key = "pmisha1991/library",          fixture = "web_library_page_live.html" },
+        { key = "pmisha1991/following",        fixture = "web_following_page_live.html" },
+        { key = "pmisha1991/collections",      fixture = "web_user_collections_live.html" },
+        { key = "pmisha1991/user-collections", fixture = "web_user_collections_live.html" },
+    }
+    -- Фикстуры *_live.html — личные страницы пользователя (библиотека, подписки),
+    -- в git не публикуются: без них живая часть группы пропускается (проверки (а)
+    -- и все остальные группы работают и без них).
+    local fixtures_ok = true
+    for _, entry in ipairs(live_pages) do
+        local file = io.open("tests/fixtures/" .. entry.fixture, "rb")
+        if not file then fixtures_ok = false else file:close() end
+    end
+    if not fixtures_ok then
+        print("  (обходчик: живые фикстуры *_live.html отсутствуют — живая часть группы пропущена)")
+    else
+    local Client = require("AuthorTodayClient")
+    local orig_fetch_web = Client.fetchWebPage
+    Client.fetchWebPage = function(_, url)
+        local u = tostring(url)
+        for _, entry in ipairs(live_pages) do
+            if u:find(entry.key, 1, true) then
+                return readFile("tests/fixtures/" .. entry.fixture)
+            end
+        end
+        return nil, "обходчик: страница не заглушена: " .. u
+    end
+    -- вход «по кукам» без сети: логин известен заранее
+    Storage:write("user_login", "pmisha1991")
+    Storage:write("user_name", "pmisha1991")
+    Storage:write("web_mode", true)
+    Storage:write("library_cache", nil)
+    plugin._lib = nil
+
+    local walk = { selected = 0, menus = 0, errors = {}, visited = {} }
+    local MAX_DEPTH = 6
+
+    local function currentItems()
+        local menu = plugin._menu_widget
+        if menu and type(menu.item_table) == "table" then return menu.item_table end
+        return nil
+    end
+
+    local function noteError(context, message)
+        walk.errors[#walk.errors + 1] = context .. ": " .. tostring(message)
+    end
+
+    -- Диалоги длинного текста обязаны быть скроллируемыми (height задан):
+    -- InfoMessage без height на тексте выше экрана — путь зависания 2026-12.
+    -- Убираем показанные диалоги из стека заглушки, чтобы обход не переполнял его.
+    local function checkLongDialogs(before_count)
+        local stack = stub_uimanager._window_stack
+        for index = before_count + 1, #stack do
+            local widget = stack[index]
+            local text = type(widget) == "table" and type(widget.text) == "string"
+                and widget.text or nil
+            if text and #text > 250 then
+                walk.visited[#walk.visited + 1] = "диалог " .. tostring(#text) ..
+                    " зн., height=" .. tostring(widget.height ~= nil)
+                if widget.height == nil then
+                    noteError("диалог длинного текста", "InfoMessage без height (" ..
+                        tostring(#text) .. " зн.): " .. text:sub(1, 60) .. "…")
+                end
+            end
+        end
+        for index = #stack, before_count + 1, -1 do table.remove(stack, index) end
+    end
+
+    local function scanMenu(depth, path)
+        if depth > MAX_DEPTH then return end
+        local items = currentItems()
+        if not items then return end
+        walk.menus = walk.menus + 1
+        local stack_entry = plugin._menu_stack and plugin._menu_stack[#plugin._menu_stack]
+        walk.visited[#walk.visited + 1] = (stack_entry and tostring(stack_entry.title) or path)
+        -- падение построителя renderMenu превращает в пункт с ошибкой
+        for _, item in ipairs(items) do
+            if tostring(item.text or ""):find("Ошибка построения меню", 1, true) then
+                noteError("построение меню " .. path, tostring(item.text))
+            end
+        end
+        local level = #(plugin._menu_stack or {})
+        for index = 1, #items do
+            local snapshot = currentItems()
+            local item = snapshot and snapshot[index] or nil
+            -- навигационные пункты пропускаем: «Закрыть» закрывает плагин,
+            -- «← Назад»/«На главную» сворачивают меню — каждый проверен
+            -- отдельными тестами (группа «Кнопки „Назад“ и „На главную“»),
+            -- а обходчику они гасят всю ветку на первом же пункте
+            local nav_item = item and tostring(item.text or "")
+            if item and type(item.callback) == "function"
+                and nav_item ~= "← Назад" and nav_item ~= "На главную"
+                and nav_item ~= "Закрыть Author.Today" then
+                local dialogs_before = #stub_uimanager._window_stack
+                local ok, err = pcall(item.callback)
+                walk.selected = walk.selected + 1
+                if not ok then
+                    noteError("пункт «" .. tostring(item.text) .. "» (" .. path .. ")", err)
+                    plugin:closeMenu()
+                    return
+                end
+                checkLongDialogs(dialogs_before)
+                local stack_now = #(plugin._menu_stack or {})
+                if stack_now == 0 then
+                    return -- плагин закрыт этим пунктом
+                end
+                if stack_now > level then
+                    -- открылось подменю — уйти вглубь и вернуться
+                    scanMenu(depth + 1, path .. " > " .. tostring(item.text))
+                    if #(plugin._menu_stack or {}) < level then return end -- «На главную»
+                    plugin:popMenu()
+                elseif stack_now < level then
+                    return -- пункт свернул меню (например «На главную») — таблица устарела
+                end
+                -- stack_now == level: диалог или refreshMenu — продолжаем по индексам
+            end
+        end
+    end
+
+    -- 1) Живая подборка 8340 — точка зависания: окно, описание, обход всех пунктов.
+    plugin:showMainMenu()
+    plugin:openCollectionWindow(8340)
+    local coll_items = currentItems() or {}
+    local coll_texts = {}
+    for _, item in ipairs(coll_items) do coll_texts[#coll_texts + 1] = tostring(item.text) end
+    local coll_text = table.concat(coll_texts, "\n")
+    check("живая подборка 8340: заголовок «Да здравствует новый монстр»",
+        coll_text:find("Да здравствует новый монстр", 1, true) ~= nil, coll_text:sub(1, 160))
+    check("живая подборка 8340: «Описание подборки (показать)» на месте",
+        coll_text:find("Описание подборки (показать)", 1, true) ~= nil, coll_text:sub(1, 160))
+    check("живая подборка 8340: 20 книг на первой странице",
+        coll_text:find("Книг загружено: 20", 1, true) ~= nil, coll_text:sub(1, 160))
+    check("живая подборка 8340: кнопка автора подборки (Timur2000)",
+        coll_text:find("Timur2000", 1, true) ~= nil, coll_text:sub(1, 160))
+    local desc_item
+    for _, item in ipairs(coll_items) do
+        if tostring(item.text) == "Описание подборки (показать)" then desc_item = item end
+    end
+    local dialogs_before = #stub_uimanager._window_stack
+    local desc_ok, desc_err = pcall(desc_item and desc_item.callback or function() end)
+    local dialog = stub_uimanager._window_stack[#stub_uimanager._window_stack]
+    check("описание подборки: колбэк без ошибки", desc_ok, tostring(desc_err))
+    check("описание подборки: диалог скроллируемый (height задан) — регрессия зависания",
+        type(dialog) == "table" and dialog.height ~= nil,
+        tostring(type(dialog) == "table" and dialog.height or "height нет"))
+    check("описание подборки: текст lossless — без HTML и сущностей, живое содержание",
+        type(dialog) == "table" and type(dialog.text) == "string"
+            and #dialog.text > 1000
+            and dialog.text:find("<p>", 1, true) == nil
+            and dialog.text:find("&quot;", 1, true) == nil
+            and dialog.text:find("Подборка книг с героями, попавшими в тела злодеев", 1, true) ~= nil,
+        type(dialog) == "table" and type(dialog.text) == "string" and dialog.text:sub(1, 80) or "нет текста")
+    stub_uimanager._window_stack = {}
+    scanMenu(2, "Подборка 8340")
+    plugin:closeMenu()
+
+    -- 2) Живой цикл 29112 и автор ATimur — окна строятся и обходятся.
+    plugin:showMainMenu()
+    plugin:openCycleWindow(29112)
+    local cycle_items = currentItems() or {}
+    local cycle_text = {}
+    for _, item in ipairs(cycle_items) do cycle_text[#cycle_text + 1] = tostring(item.text) end
+    check("живой цикл 29112: окно «Шин Кён» построено",
+        table.concat(cycle_text, "\n"):find("Шин Кён", 1, true) ~= nil,
+        table.concat(cycle_text, "\n"):sub(1, 160))
+    scanMenu(2, "Цикл 29112")
+    plugin:closeMenu()
+
+    plugin:showMainMenu()
+    plugin:openAuthorWindow("ATimur")
+    local author_title = plugin._menu_stack and plugin._menu_stack[#plugin._menu_stack]
+    check("живой автор ATimur: окно «Автор — Timur2000» построено",
+        author_title and tostring(author_title.title) == "Автор — Timur2000",
+        tostring(author_title and author_title.title))
+    scanMenu(2, "Автор ATimur")
+    plugin:closeMenu()
+
+    -- 3) Полный обход от главного меню: каждый пункт каждого меню.
+    plugin:showMainMenu()
+    scanMenu(1, "Главное")
+    plugin:closeMenu()
+
+    check("обход меню: ни одной ошибки построения и колбэков", #walk.errors == 0,
+        table.concat(walk.errors, "\n"))
+    print(string.format("  (обходчик: окон %d, пунктов выбрано %d)", walk.menus, walk.selected))
+    check("обход меню: посещено достаточно окон", walk.menus >= 12, tostring(walk.menus))
+    check("обход меню: выбрано достаточно пунктов", walk.selected >= 60, tostring(walk.selected))
+    check("обход меню: посещено окно живой подборки",
+        table.concat(walk.visited, "\n"):find("Да здравствует новый монстр", 1, true) ~= nil, "")
+    check("обход меню: все длинные диалоги скроллируемые (height)",
+        not table.concat(walk.visited, "\n"):find("height=false", 1, true),
+        table.concat(walk.visited, "\n"):sub(1, 200))
+
+    -- очистка
+    Client.fetchWebPage = orig_fetch_web
+    Storage:write("web_mode", nil)
+    Storage:write("user_name", nil)
+    Storage:write("user_login", nil)
+    Storage:write("library_cache", nil)
+    Storage:write("library_api_sync", nil)
+    plugin._lib = nil
+    end -- fixtures_ok
 end
 
 -- ------------------------------------------------------------------

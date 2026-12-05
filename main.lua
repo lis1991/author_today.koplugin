@@ -103,10 +103,25 @@ local function infoItem(text)
     return { text = text, callback = function() end }
 end
 
--- Долгое сообщение (аннотация, примечания автора, описание цикла): окно
--- без таймаута — закрывается тапом/кнопкой, а не через 5 секунд.
+-- Долгий текст (аннотация, примечания автора, описания цикла/подборки,
+-- «О себе» автора, список ошибок синхронизации): окно фиксированной высоты
+-- с прокруткой (закрытие — тап, timeout nil → не закрывается само).
+-- ВАЖНО: InfoMessage без height на длинном тексте уходит в автоподбор шрифта
+-- KOReader'а (кадр выше экрана → уменьшение шрифта по 1 с полной перевёрсткой
+-- всего текста на каждый шаг); на части сборок это зависало интерфейс до
+-- принудительного закрытия (нажатие «Описание подборки» 2026-12). Окно с
+-- height рендерится через ScrollTextWidget — высота стабильна, текст
+-- прокручивается свайпом, шрифт не уменьшается.
+local function showLongInfo(text, timeout)
+    UIManager:show(InfoMessage:new{
+        text = text,
+        height = Screen:getHeight() * 0.6,
+        timeout = timeout,
+    })
+end
+
 local function showTextInfo(text)
-    UIManager:show(InfoMessage:new{ text = text })
+    showLongInfo(text)
 end
 
 -- Распознаёт id книги из произвольной вставки: адрес страницы
@@ -730,8 +745,15 @@ end
 
 function AuthorToday:showSyncSummary(stats, failed_titles)
     Trapper:reset()
-    showInfo(self:buildSyncSummary(stats, failed_titles),
-        (stats.failed or 0) > 0 and 10 or 5)
+    local summary = self:buildSyncSummary(stats, failed_titles)
+    -- Короткий итог — всплывающее окно с таймаутом; список ошибок с названиями
+    -- — то же скроллируемое окно, что и описания (см. showLongInfo): без
+    -- таймаута (успеть прочитать) и без автоподбора шрифта на длинном тексте.
+    if (failed_titles and #failed_titles >= 3) or #summary > 400 then
+        showLongInfo(summary)
+    else
+        showInfo(summary, (stats.failed or 0) > 0 and 10 or 5)
+    end
 end
 
 -- ------------------------------------------------------------------
@@ -1654,22 +1676,25 @@ end
 --[[
 Объём книги в человеко-читаемом виде (по требованию пользователя):
   1…999          — «123 зн.»;
-  1000…999999    — «1к зн.» … «999к зн.» (целые тысячи);
-  1000000…       — «1м зн.» … «999м зн.» (целые миллионы).
+  1000…999949    — «1,00к зн.» … «999,95к зн.» (сотые доли через запятую);
+  999950…        — «1,00м зн.» … (сотые доли через запятую).
+Сотые — как у авторских листов («405,00к зн. (10,12 а.л.)» — нагляднее
+целых тысяч: виден точный порядок и легко сопоставлять с а.л.).
 Сопутствующий формат — авторские листы (см. authorSheets).
 ]]
 local function formatCharCount(size)
     size = tonumber(size)
     if not size or size <= 0 then return nil end
-    if size >= 1000000 then
-        return tostring(math.floor(size / 1000000)) .. "м зн."
+    if size >= 999950 then
+        -- 999 949 → «999,95к зн.», 999 950 → «1,00м зн.» (без «1000,00к»)
+        return (string.format("%.2f", size / 1000000):gsub("%.", ",")) .. "м зн."
     elseif size >= 1000 then
-        return tostring(math.floor(size / 1000)) .. "к зн."
+        return (string.format("%.2f", size / 1000):gsub("%.", ",")) .. "к зн."
     end
     return tostring(math.floor(size)) .. " зн."
 end
 
--- Объём в двух форматах: «312к зн. (7,82 а.л.)» — компактное число знаков
+-- Объём в двух форматах: «312,50к зн. (7,82 а.л.)» — число знаков с сотыми
 -- плюс авторские листы; без а.л., если размер неизвестен. sheets — готовое
 -- значение из парсера сайта (строкой или числом), иначе считается из размера.
 local function sizeLabel(size, sheets)
@@ -3208,7 +3233,15 @@ function AuthorToday:tryAutoSync()
         Storage:write("library_last_sync", os.time())
         Trapper:reset()
         if stats.fresh + stats.updated > 0 then
-            showInfo(self:buildSyncSummary(stats, failed), 6)
+            -- тихая автосинхронизация: короткий итог — всплывающее с таймаутом;
+            -- длинный список ошибок — скроллируемое окно (без автоподбора
+            -- шрифта), тоже с таймаутом, чтобы не мешать чтению
+            local summary = self:buildSyncSummary(stats, failed)
+            if (failed and #failed >= 3) or #summary > 400 then
+                showLongInfo(summary, 10)
+            else
+                showInfo(summary, 6)
+            end
         end
     end)
 end
